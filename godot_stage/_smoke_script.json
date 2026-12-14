@@ -1,0 +1,37 @@
+{
+  "cast": {
+    "narrator": {"id": "narrator", "name": "NARRATOR", "archetype": "civilian"},
+    "detective": {"id": "detective", "name": "VEGA", "archetype": "detective", "primary": "#430067", "accent": "#ff2674"}
+  },
+  "beats": [
+    {
+      "start": 0.0, "end": 3.0, "biome": "cosmos", "transition": "fade",
+      "dialogue": {"speaker": "NARRATOR", "text": "A tiny sun woke above the glass sea.", "mood": "talking", "portrait": false,
+        "words": [[0.2, 0.5, "A"], [0.5, 0.9, "tiny"], [0.9, 1.3, "sun"], [1.3, 1.7, "woke"], [1.7, 2.1, "above"], [2.1, 2.5, "the"], [2.5, 2.8, "glass"], [2.8, 3.0, "sea."]], "time_offset": 0.0},
+      "bodies": [
+        {"id": "sun", "style": "sun", "radius": 22, "color": "#ffd100", "pos": [135, 150], "pulse": 0.04, "spin": 0.3},
+        {"id": "earth", "style": "earth", "radius": 12, "color": "#68aed4", "parent_id": "sun", "pos": [0, 0], "orbit": {"rx": 78, "ry": 34, "speed": 0.7, "phase": 20}},
+        {"id": "moon", "style": "moon", "radius": 6, "color": "#fafdff", "parent_id": "earth", "pos": [0, 0], "orbit": {"rx": 20, "ry": 12, "speed": 1.6, "phase": 0}}
+      ],
+      "particles": null,
+      "camera": {"zoom": 1.0, "zoom_to": 1.08, "shake": 2.0}
+    },
+    {
+      "start": 3.0, "end": 6.0, "biome": "alley", "transition": "cut",
+      "dialogue": {"speaker_id": "detective", "text": "The rain remembers every name.", "mood": "smug",
+        "words": [[3.1, 3.3, "The"], [3.3, 3.6, "rain"], [3.6, 4.1, "remembers"], [4.1, 4.5, "every"], [4.5, 4.8, "name."]], "time_offset": 3.0},
+      "actors": [
+        {"id": "detective", "pos": [96, 320], "anim": "idle", "enter": "left"},
+        {"id": "narrator", "pos": [186, 318], "archetype": "civilian", "flip_h": true, "hop": true}
+      ],
+      "props": [{"prop": "lamp", "pos": [214, 330], "scale": 2.0, "bob": 1.5}],
+      "camera": {"zoom": 1.15, "pan": [135, 196], "rumble": 0.4}
+    },
+    {
+      "start": 6.0, "end": 8.5, "biome": "ocean", "transition": "flash",
+      "dialogue": {"speaker": "NARRATOR", "text": "Then the tide turned gold.", "mood": "shocked", "portrait": false},
+      "props": [{"prop": "coin", "pos": [135, 280], "scale": 2.0, "spin": 1.2, "bob": 2.0}],
+      "camera": {"zoom": 1.0, "drift": [10, -6]}
+    }
+  ]
+}

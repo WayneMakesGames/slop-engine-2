@@ -1,0 +1,1538 @@
+{
+ "version": 1,
+ "engine": "godot-stage-bubblegum16",
+ "title": "The Man Who Ate a King's Heart",
+ "duration": 34.416,
+ "fps": 30,
+ "stage": {
+  "w": 270,
+  "h": 480,
+  "hud_y": 356,
+  "hud_bottom": 474,
+  "x_min": 24.0,
+  "x_max": 246.0,
+  "y_min": 36.0,
+  "y_max": 330.0,
+  "default_pos": [
+   135.0,
+   185.0
+  ],
+  "subject_y_min": 36.0,
+  "subject_y_max": 330.0,
+  "land_floor_rect": [
+   0,
+   155,
+   270,
+   354
+  ]
+ },
+ "beat_lock": "word_boundary",
+ "script": "Oxford, 1685. William Buckland chewed the preserved heart of Louis XIV, then chased it with water. The man had already eaten a bluebottle fly. A mole. A crocodile. His geology students called him a walking stomach. So when a friend slid him a silver casket with one royal heart inside, Buckland didn't blink. He chewed it slow. Swallowed. Wiped his mouth. That's where I get stuck. A lamp, a cold shadow, one empty casket on the wood before his notes. Whatever poor Louis thought of the English, he didn't count on being dinner.",
+ "cast": {
+  "char_1": {
+   "id": "char_1",
+   "name": "Dr. Elowen Marsh",
+   "archetype": "scientist",
+   "primary": "#fafdff",
+   "secondary": "#68aed4",
+   "accent": "#ffd100",
+   "prop": "flask"
+  },
+  "char_2": {
+   "id": "char_2",
+   "name": "Inspector Vale",
+   "archetype": "detective",
+   "primary": "#234975",
+   "secondary": "#ff8426",
+   "accent": "#16171a",
+   "prop": "letter"
+  },
+  "char_3": {
+   "id": "char_3",
+   "name": "Pip the Runner",
+   "archetype": "civilian",
+   "primary": "#10d275",
+   "secondary": "#ff80a4",
+   "accent": "#fafdff",
+   "prop": "lamp"
+  }
+ },
+ "beats": [
+  {
+   "id": "beat_01",
+   "idx": 0,
+   "start": 0.0,
+   "end": 2.429,
+   "duration": 2.429,
+   "biome": "study",
+   "transition": "fade",
+   "transition_dur": 0.3,
+   "dialogue": {
+    "speaker": "Dr. Elowen Marsh",
+    "speaker_id": "char_1",
+    "text": "Oxford, 1685.",
+    "mood": "talking",
+    "accent": "#ffd100",
+    "words": [
+     [
+      0.083,
+      0.542,
+      "OXFORD"
+     ],
+     [
+      0.802,
+      2.04,
+      "1685"
+     ]
+    ],
+    "time_offset": 0.0
+   },
+   "actors": [
+    {
+     "id": "char_1",
+     "pos": [
+      96,
+      322
+     ],
+     "flip_h": false,
+     "anim": "idle",
+     "dir": "SE"
+    }
+   ],
+   "subjects": [],
+   "ground": {
+    "biome": "study",
+    "cols": 14,
+    "rows": 10,
+    "origin": [
+     135,
+     155
+    ],
+    "rect": [
+     0,
+     155,
+     270,
+     354
+    ],
+    "seed": 17
+   },
+   "props": [],
+   "bodies": [],
+   "lighting": null,
+   "particles": null,
+   "camera": {
+    "pos": [
+     135,
+     210
+    ],
+    "zoom": 1.02,
+    "zoom_to": 1.08,
+    "drift": [
+     0.0,
+     -4.0
+    ],
+    "ease": "smooth"
+   }
+  },
+  {
+   "id": "beat_02",
+   "idx": 1,
+   "start": 2.429,
+   "end": 8.184,
+   "duration": 5.755,
+   "biome": "ocean",
+   "transition": "fade",
+   "transition_dur": 0.3,
+   "dialogue": {
+    "speaker": "Dr. Elowen Marsh",
+    "speaker_id": "char_1",
+    "text": "William Buckland chewed the preserved heart of Louis XIV, then chased it with water.",
+    "mood": "talking",
+    "accent": "#ffd100",
+    "words": [
+     [
+      2.429,
+      2.736,
+      "WILLIAM"
+     ],
+     [
+      2.736,
+      3.302,
+      "BUCKLAND"
+     ],
+     [
+      3.502,
+      3.891,
+      "CHEWED"
+     ],
+     [
+      3.892,
+      3.974,
+      "THE"
+     ],
+     [
+      3.974,
+      4.387,
+      "PRESERVED"
+     ],
+     [
+      4.387,
+      4.741,
+      "HEART"
+     ],
+     [
+      4.835,
+      4.965,
+      "OF"
+     ],
+     [
+      4.965,
+      6.144,
+      "LOUIS XIV"
+     ],
+     [
+      6.509,
+      6.698,
+      "THEN"
+     ],
+     [
+      6.698,
+      7.099,
+      "CHASED"
+     ],
+     [
+      7.111,
+      7.182,
+      "IT"
+     ],
+     [
+      7.193,
+      7.311,
+      "WITH"
+     ],
+     [
+      7.311,
+      7.795,
+      "WATER"
+     ]
+    ],
+    "time_offset": 2.429
+   },
+   "actors": [],
+   "subjects": [
+    {
+     "id": "fish_0",
+     "kind": "fish",
+     "pos": [
+      58.0,
+      104.0
+     ],
+     "scale": 2.0,
+     "facing": "right",
+     "swim": [
+      24,
+      8
+     ],
+     "speed": 0.55,
+     "phase": 0.0
+    },
+    {
+     "id": "fish_1",
+     "kind": "fish",
+     "pos": [
+      88.0,
+      150.0
+     ],
+     "scale": 2.0,
+     "facing": "left",
+     "swim": [
+      28,
+      10
+     ],
+     "speed": 0.65,
+     "phase": 57.0
+    },
+    {
+     "id": "fish_2",
+     "kind": "fish",
+     "pos": [
+      118.0,
+      104.0
+     ],
+     "scale": 2.0,
+     "facing": "right",
+     "swim": [
+      32,
+      12
+     ],
+     "speed": 0.75,
+     "phase": 114.0
+    },
+    {
+     "id": "fish_3",
+     "kind": "fish",
+     "pos": [
+      148.0,
+      150.0
+     ],
+     "scale": 2.0,
+     "facing": "left",
+     "swim": [
+      36,
+      14
+     ],
+     "speed": 0.8500000000000001,
+     "phase": 171.0
+    }
+   ],
+   "ground": null,
+   "props": [],
+   "bodies": [],
+   "lighting": null,
+   "particles": [
+    {
+     "mode": "bubble",
+     "pos": [
+      135,
+      240
+     ],
+     "size": [
+      300,
+      260
+     ],
+     "count": 22,
+     "color": "#68aed4",
+     "lifetime": 4.0,
+     "alpha": 0.55
+    }
+   ],
+   "camera": {
+    "pos": [
+     135,
+     210
+    ],
+    "zoom": 1.02,
+    "zoom_to": 1.08,
+    "drift": [
+     0.0,
+     -4.0
+    ],
+    "ease": "smooth",
+    "track": {
+     "type": "subject",
+     "id": "fish_0",
+     "offset": [
+      0.0,
+      16.0
+     ]
+    }
+   }
+  },
+  {
+   "id": "beat_03",
+   "idx": 2,
+   "start": 8.184,
+   "end": 10.92,
+   "duration": 2.736,
+   "biome": "study",
+   "transition": "fade",
+   "transition_dur": 0.3,
+   "dialogue": {
+    "speaker": "Dr. Elowen Marsh",
+    "speaker_id": "char_1",
+    "text": "The man had already eaten a bluebottle fly.",
+    "mood": "talking",
+    "accent": "#ffd100",
+    "words": [
+     [
+      8.184,
+      8.231,
+      "THE"
+     ],
+     [
+      8.243,
+      8.443,
+      "MAN"
+     ],
+     [
+      8.443,
+      8.62,
+      "HAD"
+     ],
+     [
+      8.679,
+      9.021,
+      "ALREADY"
+     ],
+     [
+      9.033,
+      9.351,
+      "EATEN"
+     ],
+     [
+      9.469,
+      9.516,
+      "A"
+     ],
+     [
+      9.528,
+      10.071,
+      "BLUEBOTTLE"
+     ],
+     [
+      10.083,
+      10.531,
+      "FLY"
+     ]
+    ],
+    "time_offset": 8.184
+   },
+   "actors": [
+    {
+     "id": "char_1",
+     "pos": [
+      96,
+      322
+     ],
+     "flip_h": false,
+     "anim": "walk",
+     "from": [
+      50.0,
+      299.0
+     ],
+     "to": [
+      96,
+      322
+     ],
+     "walk_dur": 0.95,
+     "enter": "left",
+     "fps": 8.0,
+     "dir": "SE"
+    }
+   ],
+   "subjects": [],
+   "ground": {
+    "biome": "study",
+    "cols": 14,
+    "rows": 10,
+    "origin": [
+     135,
+     155
+    ],
+    "rect": [
+     0,
+     155,
+     270,
+     354
+    ],
+    "seed": 31
+   },
+   "props": [],
+   "bodies": [],
+   "lighting": null,
+   "particles": [
+    {
+     "mode": "streak",
+     "pos": [
+      135,
+      140
+     ],
+     "size": [
+      350,
+      190
+     ],
+     "count": 18,
+     "color": "#fafdff",
+     "lifetime": 1.6,
+     "alpha": 0.75
+    }
+   ],
+   "camera": {
+    "pos": [
+     135,
+     210
+    ],
+    "zoom": 1.02,
+    "zoom_to": 1.08,
+    "drift": [
+     12.0,
+     -5.0
+    ],
+    "ease": "smooth",
+    "track": {
+     "type": "actor",
+     "id": "char_1",
+     "offset": [
+      0.0,
+      12.0
+     ]
+    }
+   }
+  },
+  {
+   "id": "beat_04",
+   "idx": 3,
+   "start": 10.92,
+   "end": 11.745,
+   "duration": 0.825,
+   "biome": "study",
+   "transition": "fade",
+   "transition_dur": 0.3,
+   "dialogue": {
+    "speaker": "Dr. Elowen Marsh",
+    "speaker_id": "char_1",
+    "text": "A mole.",
+    "mood": "talking",
+    "accent": "#ffd100",
+    "words": [
+     [
+      10.92,
+      10.955,
+      "A"
+     ],
+     [
+      10.967,
+      11.356,
+      "MOLE"
+     ]
+    ],
+    "time_offset": 10.92
+   },
+   "actors": [
+    {
+     "id": "char_1",
+     "pos": [
+      96,
+      322
+     ],
+     "flip_h": false,
+     "anim": "idle",
+     "dir": "SE"
+    }
+   ],
+   "subjects": [],
+   "ground": {
+    "biome": "study",
+    "cols": 14,
+    "rows": 10,
+    "origin": [
+     135,
+     155
+    ],
+    "rect": [
+     0,
+     155,
+     270,
+     354
+    ],
+    "seed": 38
+   },
+   "props": [],
+   "bodies": [],
+   "lighting": null,
+   "particles": null,
+   "camera": {
+    "pos": [
+     135,
+     210
+    ],
+    "zoom": 1.02,
+    "zoom_to": 1.08,
+    "drift": [
+     0.0,
+     -4.0
+    ],
+    "ease": "smooth"
+   }
+  },
+  {
+   "id": "beat_05",
+   "idx": 4,
+   "start": 11.745,
+   "end": 12.818,
+   "duration": 1.073,
+   "biome": "study",
+   "transition": "fade",
+   "transition_dur": 0.3,
+   "dialogue": {
+    "speaker": "Dr. Elowen Marsh",
+    "speaker_id": "char_1",
+    "text": "A crocodile.",
+    "mood": "talking",
+    "accent": "#ffd100",
+    "words": [
+     [
+      11.745,
+      11.781,
+      "A"
+     ],
+     [
+      11.792,
+      12.429,
+      "CROCODILE"
+     ]
+    ],
+    "time_offset": 11.745
+   },
+   "actors": [
+    {
+     "id": "char_1",
+     "pos": [
+      96,
+      322
+     ],
+     "flip_h": false,
+     "anim": "idle",
+     "dir": "SE"
+    }
+   ],
+   "subjects": [],
+   "ground": {
+    "biome": "study",
+    "cols": 14,
+    "rows": 10,
+    "origin": [
+     135,
+     155
+    ],
+    "rect": [
+     0,
+     155,
+     270,
+     354
+    ],
+    "seed": 45
+   },
+   "props": [],
+   "bodies": [],
+   "lighting": null,
+   "particles": null,
+   "camera": {
+    "pos": [
+     135,
+     210
+    ],
+    "zoom": 1.02,
+    "zoom_to": 1.08,
+    "drift": [
+     0.0,
+     -4.0
+    ],
+    "ease": "smooth"
+   }
+  },
+  {
+   "id": "beat_06",
+   "idx": 5,
+   "start": 12.818,
+   "end": 15.802,
+   "duration": 2.984,
+   "biome": "study",
+   "transition": "fade",
+   "transition_dur": 0.3,
+   "dialogue": {
+    "speaker": "Dr. Elowen Marsh",
+    "speaker_id": "char_1",
+    "text": "His geology students called him a walking stomach.",
+    "mood": "talking",
+    "accent": "#ffd100",
+    "words": [
+     [
+      12.818,
+      12.972,
+      "HIS"
+     ],
+     [
+      12.972,
+      13.538,
+      "GEOLOGY"
+     ],
+     [
+      13.538,
+      13.927,
+      "STUDENTS"
+     ],
+     [
+      13.939,
+      14.198,
+      "CALLED"
+     ],
+     [
+      14.198,
+      14.304,
+      "HIM"
+     ],
+     [
+      14.41,
+      14.469,
+      "A"
+     ],
+     [
+      14.469,
+      14.941,
+      "WALKING"
+     ],
+     [
+      14.953,
+      15.436,
+      "STOMACH"
+     ]
+    ],
+    "time_offset": 12.818
+   },
+   "actors": [
+    {
+     "id": "char_1",
+     "pos": [
+      96,
+      322
+     ],
+     "flip_h": false,
+     "anim": "idle",
+     "dir": "SE"
+    }
+   ],
+   "subjects": [],
+   "ground": {
+    "biome": "study",
+    "cols": 14,
+    "rows": 10,
+    "origin": [
+     135,
+     155
+    ],
+    "rect": [
+     0,
+     155,
+     270,
+     354
+    ],
+    "seed": 52
+   },
+   "props": [],
+   "bodies": [],
+   "lighting": null,
+   "particles": null,
+   "camera": {
+    "pos": [
+     135,
+     210
+    ],
+    "zoom": 1.02,
+    "zoom_to": 1.08,
+    "drift": [
+     0.0,
+     -4.0
+    ],
+    "ease": "smooth"
+   }
+  },
+  {
+   "id": "beat_07",
+   "idx": 6,
+   "start": 15.802,
+   "end": 21.191,
+   "duration": 5.389,
+   "biome": "study",
+   "transition": "cut",
+   "transition_dur": 0.3,
+   "dialogue": {
+    "speaker": "Dr. Elowen Marsh",
+    "speaker_id": "char_1",
+    "text": "So when a friend slid him a silver casket with one royal heart inside, Buckland didn't blink.",
+    "mood": "talking",
+    "accent": "#ffd100",
+    "words": [
+     [
+      15.802,
+      15.908,
+      "SO"
+     ],
+     [
+      15.908,
+      15.991,
+      "WHEN"
+     ],
+     [
+      15.991,
+      16.038,
+      "A"
+     ],
+     [
+      16.038,
+      16.403,
+      "FRIEND"
+     ],
+     [
+      16.403,
+      16.639,
+      "SLID"
+     ],
+     [
+      16.639,
+      16.745,
+      "HIM"
+     ],
+     [
+      16.757,
+      16.816,
+      "A"
+     ],
+     [
+      16.816,
+      17.252,
+      "SILVER"
+     ],
+     [
+      17.252,
+      17.712,
+      "CASKET"
+     ],
+     [
+      17.724,
+      17.866,
+      "WITH"
+     ],
+     [
+      17.866,
+      18.255,
+      "ONE"
+     ],
+     [
+      18.267,
+      18.573,
+      "ROYAL"
+     ],
+     [
+      18.573,
+      18.844,
+      "HEART"
+     ],
+     [
+      18.844,
+      19.375,
+      "INSIDE"
+     ],
+     [
+      19.634,
+      20.177,
+      "BUCKLAND"
+     ],
+     [
+      20.189,
+      20.413,
+      "DIDN'T"
+     ],
+     [
+      20.413,
+      20.802,
+      "BLINK"
+     ]
+    ],
+    "time_offset": 15.802
+   },
+   "actors": [
+    {
+     "id": "char_1",
+     "pos": [
+      96,
+      322
+     ],
+     "flip_h": false,
+     "anim": "idle",
+     "dir": "SE"
+    }
+   ],
+   "subjects": [],
+   "ground": {
+    "biome": "study",
+    "cols": 14,
+    "rows": 10,
+    "origin": [
+     135,
+     155
+    ],
+    "rect": [
+     0,
+     155,
+     270,
+     354
+    ],
+    "seed": 59
+   },
+   "props": [],
+   "bodies": [],
+   "lighting": null,
+   "particles": null,
+   "camera": {
+    "pos": [
+     135,
+     210
+    ],
+    "zoom": 1.02,
+    "zoom_to": 1.08,
+    "drift": [
+     0.0,
+     -4.0
+    ],
+    "ease": "smooth"
+   }
+  },
+  {
+   "id": "beat_08",
+   "idx": 7,
+   "start": 21.191,
+   "end": 22.3,
+   "duration": 1.109,
+   "biome": "study",
+   "transition": "fade",
+   "transition_dur": 0.3,
+   "dialogue": {
+    "speaker": "Dr. Elowen Marsh",
+    "speaker_id": "char_1",
+    "text": "He chewed it slow.",
+    "mood": "talking",
+    "accent": "#ffd100",
+    "words": [
+     [
+      21.191,
+      21.238,
+      "HE"
+     ],
+     [
+      21.238,
+      21.439,
+      "CHEWED"
+     ],
+     [
+      21.439,
+      21.498,
+      "IT"
+     ],
+     [
+      21.498,
+      21.922,
+      "SLOW"
+     ]
+    ],
+    "time_offset": 21.191
+   },
+   "actors": [
+    {
+     "id": "char_1",
+     "pos": [
+      96,
+      322
+     ],
+     "flip_h": false,
+     "anim": "idle",
+     "dir": "SE"
+    }
+   ],
+   "subjects": [],
+   "ground": {
+    "biome": "study",
+    "cols": 14,
+    "rows": 10,
+    "origin": [
+     135,
+     155
+    ],
+    "rect": [
+     0,
+     155,
+     270,
+     354
+    ],
+    "seed": 66
+   },
+   "props": [],
+   "bodies": [],
+   "lighting": null,
+   "particles": null,
+   "camera": {
+    "pos": [
+     135,
+     210
+    ],
+    "zoom": 1.02,
+    "zoom_to": 1.08,
+    "drift": [
+     0.0,
+     -4.0
+    ],
+    "ease": "smooth"
+   }
+  },
+  {
+   "id": "beat_09",
+   "idx": 8,
+   "start": 22.3,
+   "end": 23.219,
+   "duration": 0.919,
+   "biome": "study",
+   "transition": "fade",
+   "transition_dur": 0.3,
+   "dialogue": {
+    "speaker": "Dr. Elowen Marsh",
+    "speaker_id": "char_1",
+    "text": "Swallowed.",
+    "mood": "talking",
+    "accent": "#ffd100",
+    "words": [
+     [
+      22.3,
+      22.83,
+      "SWALLOWED"
+     ]
+    ],
+    "time_offset": 22.3
+   },
+   "actors": [
+    {
+     "id": "char_1",
+     "pos": [
+      96,
+      322
+     ],
+     "flip_h": false,
+     "anim": "idle",
+     "dir": "SE"
+    }
+   ],
+   "subjects": [],
+   "ground": {
+    "biome": "study",
+    "cols": 14,
+    "rows": 10,
+    "origin": [
+     135,
+     155
+    ],
+    "rect": [
+     0,
+     155,
+     270,
+     354
+    ],
+    "seed": 73
+   },
+   "props": [],
+   "bodies": [],
+   "lighting": null,
+   "particles": null,
+   "camera": {
+    "pos": [
+     135,
+     210
+    ],
+    "zoom": 1.02,
+    "zoom_to": 1.08,
+    "drift": [
+     0.0,
+     -4.0
+    ],
+    "ease": "smooth"
+   }
+  },
+  {
+   "id": "beat_10",
+   "idx": 9,
+   "start": 23.219,
+   "end": 24.316,
+   "duration": 1.097,
+   "biome": "study",
+   "transition": "fade",
+   "transition_dur": 0.3,
+   "dialogue": {
+    "speaker": "Dr. Elowen Marsh",
+    "speaker_id": "char_1",
+    "text": "Wiped his mouth.",
+    "mood": "talking",
+    "accent": "#ffd100",
+    "words": [
+     [
+      23.219,
+      23.396,
+      "WIPED"
+     ],
+     [
+      23.396,
+      23.491,
+      "HIS"
+     ],
+     [
+      23.491,
+      23.927,
+      "MOUTH"
+     ]
+    ],
+    "time_offset": 23.219
+   },
+   "actors": [
+    {
+     "id": "char_1",
+     "pos": [
+      96,
+      322
+     ],
+     "flip_h": false,
+     "anim": "idle",
+     "dir": "SE"
+    }
+   ],
+   "subjects": [],
+   "ground": {
+    "biome": "study",
+    "cols": 14,
+    "rows": 10,
+    "origin": [
+     135,
+     155
+    ],
+    "rect": [
+     0,
+     155,
+     270,
+     354
+    ],
+    "seed": 80
+   },
+   "props": [],
+   "bodies": [],
+   "lighting": null,
+   "particles": null,
+   "camera": {
+    "pos": [
+     135,
+     210
+    ],
+    "zoom": 1.02,
+    "zoom_to": 1.08,
+    "drift": [
+     0.0,
+     -4.0
+    ],
+    "ease": "smooth"
+   }
+  },
+  {
+   "id": "beat_11",
+   "idx": 10,
+   "start": 24.316,
+   "end": 25.483,
+   "duration": 1.167,
+   "biome": "study",
+   "transition": "fade",
+   "transition_dur": 0.3,
+   "dialogue": {
+    "speaker": "Dr. Elowen Marsh",
+    "speaker_id": "char_1",
+    "text": "That's where I get stuck.",
+    "mood": "talking",
+    "accent": "#ffd100",
+    "words": [
+     [
+      24.316,
+      24.41,
+      "THAT'S"
+     ],
+     [
+      24.41,
+      24.481,
+      "WHERE"
+     ],
+     [
+      24.481,
+      24.54,
+      "I"
+     ],
+     [
+      24.54,
+      24.67,
+      "GET"
+     ],
+     [
+      24.682,
+      25.106,
+      "STUCK"
+     ]
+    ],
+    "time_offset": 24.316
+   },
+   "actors": [
+    {
+     "id": "char_1",
+     "pos": [
+      96,
+      322
+     ],
+     "flip_h": false,
+     "anim": "idle",
+     "dir": "SE"
+    }
+   ],
+   "subjects": [],
+   "ground": {
+    "biome": "study",
+    "cols": 14,
+    "rows": 10,
+    "origin": [
+     135,
+     155
+    ],
+    "rect": [
+     0,
+     155,
+     270,
+     354
+    ],
+    "seed": 87
+   },
+   "props": [],
+   "bodies": [],
+   "lighting": null,
+   "particles": null,
+   "camera": {
+    "pos": [
+     135,
+     210
+    ],
+    "zoom": 1.02,
+    "zoom_to": 1.08,
+    "drift": [
+     0.0,
+     -4.0
+    ],
+    "ease": "smooth"
+   }
+  },
+  {
+   "id": "beat_12",
+   "idx": 11,
+   "start": 25.483,
+   "end": 30.566,
+   "duration": 5.083,
+   "biome": "alley",
+   "transition": "fade",
+   "transition_dur": 0.3,
+   "dialogue": {
+    "speaker": "Dr. Elowen Marsh",
+    "speaker_id": "char_1",
+    "text": "A lamp, a cold shadow, one empty casket on the wood before his notes.",
+    "mood": "deadpan",
+    "accent": "#ffd100",
+    "words": [
+     [
+      25.483,
+      25.542,
+      "A"
+     ],
+     [
+      25.542,
+      25.92,
+      "LAMP"
+     ],
+     [
+      26.368,
+      26.427,
+      "A"
+     ],
+     [
+      26.439,
+      26.804,
+      "COLD"
+     ],
+     [
+      26.816,
+      27.441,
+      "SHADOW"
+     ],
+     [
+      27.842,
+      28.125,
+      "ONE"
+     ],
+     [
+      28.231,
+      28.467,
+      "EMPTY"
+     ],
+     [
+      28.467,
+      28.891,
+      "CASKET"
+     ],
+     [
+      28.892,
+      28.974,
+      "ON"
+     ],
+     [
+      28.974,
+      29.033,
+      "THE"
+     ],
+     [
+      29.033,
+      29.269,
+      "WOOD"
+     ],
+     [
+      29.269,
+      29.564,
+      "BEFORE"
+     ],
+     [
+      29.564,
+      29.67,
+      "HIS"
+     ],
+     [
+      29.682,
+      30.177,
+      "NOTES"
+     ]
+    ],
+    "time_offset": 25.483
+   },
+   "actors": [
+    {
+     "id": "char_1",
+     "pos": [
+      96,
+      322
+     ],
+     "flip_h": false,
+     "anim": "idle",
+     "dir": "SE"
+    }
+   ],
+   "subjects": [],
+   "ground": {
+    "biome": "alley",
+    "cols": 14,
+    "rows": 10,
+    "origin": [
+     135,
+     155
+    ],
+    "rect": [
+     0,
+     155,
+     270,
+     354
+    ],
+    "seed": 94
+   },
+   "props": [
+    {
+     "prop": "lamp",
+     "pos": [
+      56,
+      304
+     ],
+     "scale": 2.0
+    },
+    {
+     "prop": "letter",
+     "pos": [
+      214,
+      304
+     ],
+     "scale": 2.0,
+     "bob": 2.0,
+     "freq": 2.0,
+     "phase": 60.0
+    }
+   ],
+   "bodies": [],
+   "lighting": {
+    "lights": [
+     {
+      "pos": [
+       135,
+       205
+      ],
+      "color": "#68aed4",
+      "energy": 0.35,
+      "scale": 4.2,
+      "flicker": 0.04
+     },
+     {
+      "pos": [
+       196,
+       178
+      ],
+      "color": "#ffd100",
+      "energy": 0.45,
+      "scale": 4.2,
+      "flicker": 0.18
+     }
+    ],
+    "ambient": "#234975"
+   },
+   "particles": [
+    {
+     "mode": "snow",
+     "pos": [
+      135,
+      150
+     ],
+     "size": [
+      340,
+      300
+     ],
+     "count": 34,
+     "color": "#fafdff",
+     "lifetime": 4.0,
+     "alpha": 0.7
+    }
+   ],
+   "camera": {
+    "pos": [
+     135,
+     210
+    ],
+    "zoom": 1.02,
+    "zoom_to": 1.08,
+    "drift": [
+     0.0,
+     -4.0
+    ],
+    "ease": "smooth"
+   }
+  },
+  {
+   "id": "beat_13",
+   "idx": 12,
+   "start": 30.566,
+   "end": 34.416,
+   "duration": 3.85,
+   "biome": "study",
+   "transition": "fade",
+   "transition_dur": 0.3,
+   "dialogue": {
+    "speaker": "Dr. Elowen Marsh",
+    "speaker_id": "char_1",
+    "text": "Whatever poor Louis thought of the English, he didn't count on being dinner.",
+    "mood": "talking",
+    "accent": "#ffd100",
+    "words": [
+     [
+      30.566,
+      30.873,
+      "WHATEVER"
+     ],
+     [
+      30.884,
+      31.156,
+      "POOR"
+     ],
+     [
+      31.156,
+      31.533,
+      "LOUIS"
+     ],
+     [
+      31.545,
+      31.745,
+      "THOUGHT"
+     ],
+     [
+      31.757,
+      31.804,
+      "OF"
+     ],
+     [
+      31.804,
+      31.863,
+      "THE"
+     ],
+     [
+      31.863,
+      32.417,
+      "ENGLISH"
+     ],
+     [
+      32.653,
+      32.736,
+      "HE"
+     ],
+     [
+      32.736,
+      32.936,
+      "DIDN'T"
+     ],
+     [
+      32.936,
+      33.255,
+      "COUNT"
+     ],
+     [
+      33.267,
+      33.384,
+      "ON"
+     ],
+     [
+      33.384,
+      33.679,
+      "BEING"
+     ],
+     [
+      33.679,
+      34.092,
+      "DINNER"
+     ]
+    ],
+    "time_offset": 30.566
+   },
+   "actors": [
+    {
+     "id": "char_1",
+     "pos": [
+      96,
+      322
+     ],
+     "flip_h": false,
+     "anim": "idle",
+     "dir": "SE"
+    }
+   ],
+   "subjects": [],
+   "ground": {
+    "biome": "study",
+    "cols": 14,
+    "rows": 10,
+    "origin": [
+     135,
+     155
+    ],
+    "rect": [
+     0,
+     155,
+     270,
+     354
+    ],
+    "seed": 101
+   },
+   "props": [],
+   "bodies": [],
+   "lighting": null,
+   "particles": null,
+   "camera": {
+    "pos": [
+     135,
+     210
+    ],
+    "zoom": 1.02,
+    "zoom_to": 1.08,
+    "drift": [
+     0.0,
+     -4.0
+    ],
+    "ease": "smooth"
+   }
+  }
+ ]
+}

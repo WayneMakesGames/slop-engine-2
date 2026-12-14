@@ -1,33 +1,48 @@
-import asyncio
+"""FastAPI server for the deterministic Bubblegum-16 isometric Shorts studio.
+
+Pipeline:
+  topic -> DeepSeek script -> Pass 1 concept lock (cast + worlds, CC0 8-way
+  actor/creature sheets + tileset previews in projects/{pid}/concept) -> TTS +
+  WordBoundary -> Pass 2 beat choreography -> Godot 4.8 Movie Maker stage ->
+  single-pass FFmpeg transcode to 1080x1920.
+"""
 import json
 import os
-import random
 import re
-import shutil
 import threading
-import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+import time
+from typing import Any
+
 from dotenv import load_dotenv, set_key
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from openai import OpenAI
+from PIL import Image
 from pydantic import BaseModel
 
+import asset_pack
+import godot_engine
 import human_wash
 import media_engine
-import pixel_engine
+import pixel_engine as pe
 import research_facts
+import stage_engine
 import tts_engine
 
-load_dotenv()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ENV_PATH = os.path.join(BASE_DIR, ".env")
+PROJECTS_DIR = os.path.join(BASE_DIR, "projects")
+SHARED_DIR = os.path.join(BASE_DIR, "shared")
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+load_dotenv(ENV_PATH)
+os.makedirs(PROJECTS_DIR, exist_ok=True)
+os.makedirs(SHARED_DIR, exist_ok=True)
 
-os.makedirs("projects", exist_ok=True)
-os.makedirs("shared", exist_ok=True)
-os.makedirs("static", exist_ok=True)
+app = FastAPI(title="Bubblegum-16 Pixel Studio")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.mount("/projects", StaticFiles(directory=PROJECTS_DIR), name="projects")
+app.mount("/shared", StaticFiles(directory=SHARED_DIR), name="shared")
 
-NICHES_FILE = os.path.join("projects", "niches.json")
 DEFAULT_NICHES = [
     "Mystery & Suspense",
     "Weird Science & Animal Facts",
@@ -35,1630 +50,2215 @@ DEFAULT_NICHES = [
     "Movie Breakdowns",
     "History What-Ifs",
 ]
+NICHES_PATH = os.path.join(SHARED_DIR, "niches.json")
+DEFAULT_VOICE = tts_engine.VOICES[0]["id"]
+BP_KINDS = ("glow_orb", "accretion_disk", "beam_jet", "voxel_box", "organic_body", "particle_emitter")
 
-app = FastAPI(title="AI Video Studio V4.0")
-
-
-@app.exception_handler(Exception)
-async def _unhandled_exception_handler(request, exc: Exception):
-    """Never let an edit/render die as a bare 'Internal Server Error': the UI shows this detail."""
-    traceback.print_exc()
-    return JSONResponse(status_code=500, content={"detail": traceback.format_exc()})
-
-
-app.mount("/projects", StaticFiles(directory="projects"), name="projects")
-app.mount("/shared", StaticFiles(directory="shared"), name="shared")
-
-PROGRESS: dict[str, dict] = {}
+_PROGRESS: dict[str, dict[str, Any]] = {}
 _PROGRESS_LOCK = threading.Lock()
-_RENDER_LOCKS: dict[str, asyncio.Lock] = {}
+_RENDER_LOCK = threading.Lock()
 
 
-def render_lock(pid: str) -> asyncio.Lock:
-    """One render at a time per project: voice.mp3 / subs.ass / final.mp4 are shared files,
-    and two concurrent renders used to overwrite voice.mp3 while the other was probing it."""
-    lock = _RENDER_LOCKS.get(pid)
-    if lock is None:
-        lock = asyncio.Lock()
-        _RENDER_LOCKS[pid] = lock
-    return lock
-
-
-def set_progress(pid: str, pct: int, step: str):
+def _set_progress(pid: str, pct: int, step: str, **extra):
     with _PROGRESS_LOCK:
-        PROGRESS[pid] = {"pct": pct, "step": step}
+        cur = _PROGRESS.get(pid, {})
+        cur.update({"pct": int(max(0, min(100, pct))), "step": step,
+                    "updated_at": time.time(), **extra})
+        _PROGRESS[pid] = cur
 
 
-def get_client() -> OpenAI:
-    load_dotenv(override=True)
-    key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+def _get_progress(pid: str) -> dict:
+    with _PROGRESS_LOCK:
+        return dict(_PROGRESS.get(pid, {"pct": 0, "step": ""}))
+
+
+def _clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def _stable_int(*parts) -> int:
+    return research_facts._stable_int(*[str(p) for p in parts])
+
+
+def _load_niches() -> list[str]:
+    if os.path.exists(NICHES_PATH):
+        try:
+            data = json.loads(open(NICHES_PATH, "r", encoding="utf-8").read())
+            if isinstance(data, list) and data:
+                return [str(x) for x in data]
+        except Exception:
+            pass
+    return list(DEFAULT_NICHES)
+
+
+def _save_niches(items: list[str]):
+    with open(NICHES_PATH, "w", encoding="utf-8") as f:
+        json.dump(items, f, indent=2)
+
+
+def _api_key() -> str:
+    return (os.getenv("DEEPSEEK_API_KEY") or "").strip()
+
+
+def _deepseek_client():
+    key = _api_key()
     if not key:
-        raise HTTPException(status_code=400, detail="DEEPSEEK_API_KEY is missing. Add it in Settings.")
+        return None
+    from openai import OpenAI
     return OpenAI(api_key=key, base_url="https://api.deepseek.com")
 
 
-async def _render_voice(script: str, voice: str, out_dir: str, font_size: int = 78,
-                        color_hex: str = "#FFFF00", margin_v: int = 340) -> dict:
-    """Synthesize voice + ASS captions, never letting a stalled websocket hang a render.
-
-    1. edge-tts in a killable child process (150s watchdog, child-level 2x120s attempts,
-       parent cap 180s per try) — retried once from the parent.
-    2. gTTS over plain HTTPS if edge-tts keeps failing.
-    """
-    last_err: Exception | None = None
-    for attempt in range(2):
-        try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(
-                    tts_engine.synthesize_to_disk, script, voice, out_dir, font_size, color_hex, margin_v,
-                ),
-                timeout=180.0,
-            )
-        except Exception as e:
-            last_err = e
-            traceback.print_exc()
-    try:
-        return await asyncio.to_thread(
-            tts_engine.synthesize_fallback, script, out_dir, font_size, color_hex, margin_v,
-        )
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(
-            status_code=500,
-            detail=f"Voiceover synthesis failed (edge-tts: {last_err!r}; fallback: {e!r})",
-        )
+def _safe_pid(pid: str) -> str:
+    if not pid or not re.fullmatch(r"[A-Za-z0-9_-]{3,80}", pid):
+        raise HTTPException(status_code=400, detail="Invalid project id")
+    return pid
 
 
-# --------------------------------------------------------------------------- #
-# 2-Pass AI Director: locked concept bible -> literal per-sentence scenes
-#
-# Pass 1 (`plan_concept_art`) has DeepSeek read the whole script and return a
-# visual bible - characters + environments with exact visual DNA and a seed -
-# which `pixel_engine.generate_pixel_art` paints once into concept/{id}.png.
-# Pass 2 rereads the script WITH that bible and splits it into 8-12 sentence
-# beats (or one beat per sentence for a short script): character_id /
-# environment_id / scene_prompt / camera / transition. `scene_prompt` is the
-# literal physical scene acting out that exact sentence - no metaphors.
-# Each beat is painted from the locked DNA + seed, then animated with an FFmpeg
-# camera move. Beat lengths are read straight from edge-tts WordBoundary stamps:
-# the 0.22s crossfade into a beat finishes exactly on its first spoken word.
-# --------------------------------------------------------------------------- #
-XFADE_DUR = media_engine.XFADE_DUR
-BEAT_MIN, BEAT_MAX = 8, 12
-SHORT_SCRIPT_WORDS = 80
-CAMERAS = pixel_engine.CAMERAS
-
-_ACTION_HINTS = (
-    (("bomb", "timer", "explode", "explosion", "blast", "detonate"),
-     "plants a ticking bomb and checks the timer as the red digits count down"),
-    (("sneak", "quiet", "creep", "hide", "stealth"),
-     "creeps through the shadows, hugging the wall to stay out of sight"),
-    (("run", "escape", "chase", "flee", "hunt"),
-     "sprints flat out as the scene erupts behind them"),
-    (("hack", "code", "computer", "data", "cyber"),
-     "hacks a glowing terminal, fingers flying across the keys"),
-    (("gold", "treasure", "rich", "diamond", "valuable", "fortune"),
-     "wrenches open the vault and stares into a blinding pile of gold"),
-    (("fight", "punch", "attack", "battle", "war"),
-     "swings hard at the attacker in a burst of sparks"),
-    (("map", "search", "find", "discover", "explore"),
-     "traces the route across a glowing paper map"),
-    (("fall", "drop", "trip", "sink", "plunge"),
-     "loses their footing and plunges into the dark"),
-    (("rocket", "launch", "orbit", "space", "nasa"),
-     "straps in as the rocket engines ignite beneath them"),
-    (("celebrate", "win", "success", "victory", "record"),
-     "throws both arms up in victory as confetti bursts"),
-    (("shock", "surprise", "crazy", "weird", "never", "unbelievable"),
-     "freezes mid-step as the truth finally lands"),
-    (("science", "chemical", "lab", "dna", "experiment"),
-     "holds up a bubbling flask under the lab lights"),
-)
-
-_ACTION_CYCLE = (
-    "turns straight to the viewer and talks fast, hands moving",
-    "leans in close, eyes locked on the lens",
-    "steps forward into the light and gestures at the scene",
-    "grabs the nearest object and holds it up to the camera",
-    "spins around to face what is coming",
-)
+def _project_dir(pid: str) -> str:
+    return os.path.join(PROJECTS_DIR, _safe_pid(pid))
 
 
-
-def _norm_words(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9']+", (text or "").lower())
-
-
-def _split_sentences(text: str) -> list[str]:
-    parts = re.split(r"(?<=[.!?])\s+", (text or "").strip())
-    return [p.strip() for p in parts if p.strip()]
+def _project_path(pid: str) -> str:
+    return os.path.join(_project_dir(pid), "project.json")
 
 
-def _pick_vocab(value, allowed: tuple, fallback: str) -> str:
-    v = str(value or "").strip().lower().replace(" ", "_").replace("-", "_")
-    return v if v in allowed else fallback
-
-
-def _guess_action(line: str, idx: int) -> str:
-    low = line.lower()
-    for keys, action in _ACTION_HINTS:
-        if any(k in low for k in keys):
-            return action
-    return _ACTION_CYCLE[idx % len(_ACTION_CYCLE)]
-
-
-def _normalize_concept(concept) -> dict:
-    """Coerce a stored (possibly empty) concept bible into usable assets."""
-    concept = concept if isinstance(concept, dict) else {}
-    chars = [c for c in (concept.get("characters") or [])
-             if isinstance(c, dict) and str(c.get("id") or "").strip()]
-    envs = [e for e in (concept.get("environments") or [])
-            if isinstance(e, dict) and str(e.get("id") or "").strip()]
-    if not chars:
-        chars = [{"id": "char_1", "name": "the protagonist",
-                  "visual_dna": ("the recurring protagonist: consistent face, hair, build, "
-                                 "clothing and colours in every shot"),
-                  "seed": 1001}]
-    if not envs:
-        envs = [{"id": "env_1", "name": "the recurring world",
-                 "visual_dna": ("the recurring environment: consistent lighting, architecture, "
-                                "weather and colour palette in every shot"),
-                 "seed": 2001}]
-    out = dict(concept)
-    out["characters"] = chars
-    out["environments"] = envs
-    return out
-
-
-def _pick_id(value, assets: list[dict], fallback: str) -> str:
-    v = str(value or "").strip()
-    ids = [str(a.get("id")) for a in assets]
-    if v in ids:
-        return v
-    low = v.lower().replace(" ", "_")
-    for asset_id in ids:
-        if asset_id.lower() == low:
-            return asset_id
-    return fallback
-
-
-def _literal_scene_prompt(line: str, character: dict, environment: dict, action: str = "") -> str:
-    """Deterministic literal frame used when a beat arrives without a usable scene_prompt."""
-    who = str(character.get("name") or "the protagonist").strip()
-    where = str(environment.get("name") or "the scene").strip()
-    moment = " ".join(str(line or "").split()).rstrip(".")
-    parts = [f"{who} in {where}."]
-    if moment:
-        parts.append(f"The exact moment on screen: {moment}.")
-    if action:
-        parts.append(f"{who} {str(action).strip().rstrip('.')}.")
-    dna = str(character.get("visual_dna") or "").strip()
-    if dna:
-        parts.append(f"{dna}.")
-    return " ".join(parts)[:600]
-
-
-def _sanitize_beat(raw: dict, idx: int, concept: dict) -> dict:
-    """Force one model/UI beat onto the locked concept ids + engine vocabularies."""
-    chars = concept["characters"]
-    envs = concept["environments"]
-    char_id = _pick_id(raw.get("character_id") or raw.get("character"),
-                       chars, chars[idx % len(chars)]["id"])
-    env_id = _pick_id(raw.get("environment_id") or raw.get("environment") or raw.get("setting"),
-                      envs, envs[idx % len(envs)]["id"])
-    char = next((c for c in chars if str(c.get("id")) == char_id), chars[idx % len(chars)])
-    env = next((e for e in envs if str(e.get("id")) == env_id), envs[idx % len(envs)])
-    line = " ".join(str(raw.get("narration_line") or "").split())
-    action = " ".join(str(raw.get("action") or "").split())
-    if len(action) < 4:
-        action = _guess_action(line, idx)
-    scene = " ".join(str(raw.get("scene_prompt") or raw.get("visual_prompt")
-                         or raw.get("scene") or "").split())
-    if len(scene) < 24:
-        scene = _literal_scene_prompt(line, char, env, action)
+def _default_tracks() -> dict:
     return {
-        "character_id": char_id,
-        "environment_id": env_id,
-        "action": action[:240],
-        "scene_prompt": scene[:600],
-        "camera": _pick_vocab(raw.get("camera"), CAMERAS, CAMERAS[idx % len(CAMERAS)]),
-        "transition": _pick_vocab(raw.get("transition"), media_engine.XFADE_TRANSITIONS,
-                                  media_engine.XFADE_TRANSITIONS[idx % len(media_engine.XFADE_TRANSITIONS)]),
+        "v1": [],
+        "t1_captions": {
+            # The Godot stage renders the PMD dialogue box itself; yellow .ass
+            # subtitles must never burn over the speaker name bar.
+            "enabled": False, "font_size": 78, "color": "#ffd100",
+            "margin_v": 340, "src": "",
+        },
+        "a1_voice": {"src": "", "muted": False, "volume": 1.0},
+        "a2_music": {"src": media_engine.MUSIC_BED_WEB, "muted": False, "volume": 0.12},
     }
 
 
-def _deterministic_beats(script: str, concept: dict) -> list[dict]:
-    """Offline fallback: verbatim sentence split + literal staging.
-
-    Wordy scripts (80+ words) are rebalanced to 8-12 beats; a short script keeps
-    exactly one beat per sentence so every scene maps 1:1 to what is spoken.
-    """
-    concept = _normalize_concept(concept)
-    sentences = _split_sentences(script)
-    if not sentences:
-        return []
-    word_total = len(_norm_words(script))
-    target_min = BEAT_MIN if word_total >= SHORT_SCRIPT_WORDS else min(BEAT_MIN, len(sentences))
-    while len(sentences) < target_min:
-        longest = max(range(len(sentences)), key=lambda i: len(sentences[i].split()))
-        words = sentences[longest].split()
-        if len(words) < 6:
-            break
-        # Split at the comma nearest the middle so both halves stay readable.
-        mid = len(words) // 2
-        cut = next((i for i in sorted(range(1, len(words)), key=lambda i: abs(i - mid))
-                    if words[i - 1].endswith(",")), mid)
-        cut = max(3, min(cut, len(words) - 3))
-        sentences[longest:longest + 1] = [" ".join(words[:cut]), " ".join(words[cut:])]
-    while len(sentences) > BEAT_MAX:
-        pairs = [(len(sentences[i].split()) + len(sentences[i + 1].split()), i)
-                 for i in range(len(sentences) - 1)]
-        _, i = min(pairs)
-        sentences[i:i + 2] = [f"{sentences[i]} {sentences[i + 1]}"]
-    beats = []
-    for idx, line in enumerate(sentences):
-        beats.append({
-            "narration_line": line,
-            **_sanitize_beat({"narration_line": line, "action": _guess_action(line, idx)},
-                             idx, concept),
-        })
-    return beats
-
-
-def _word_coverage(beats: list[dict], script: str) -> float:
-    """1.0 when the beat lines reproduce the script word for word (in order)."""
-    import difflib
-
-    target = _norm_words(script)
-    got = _norm_words(" ".join(str(b.get("narration_line", "")) for b in beats))
-    if not target:
-        return 0.0
-    return difflib.SequenceMatcher(None, target, got, autojunk=False).ratio()
+def _ensure_project_shape(p: dict) -> dict:
+    p.setdefault("id", "")
+    p.setdefault("title", "Untitled Short")
+    p.setdefault("niche", DEFAULT_NICHES[0])
+    p.setdefault("topic", "")
+    p.setdefault("script", "")
+    p.setdefault("ai_draft", "")
+    p.setdefault("last_voiced_script", "")
+    p.setdefault("voice", DEFAULT_VOICE)
+    p.setdefault("visual_mode", "pixel")
+    p.setdefault("engine", "bubblegum16-iso")
+    p.setdefault("status", "draft")
+    p.setdefault("final_video", "")
+    p.setdefault("final_rev", 0)
+    p.setdefault("style_bible", {"engine": "bubblegum16-iso", "palette": "Bubblegum-16",
+                                 "projection": "2:1 isometric", "fps": 30})
+    ca = p.get("concept_art")
+    if not isinstance(ca, dict):
+        ca = {}
+    ca.setdefault("characters", [])
+    ca.setdefault("environments", [])
+    ca.setdefault("warning", "")
+    p["concept_art"] = ca
+    p.setdefault("beats", [])
+    p.setdefault("artifacts", {})
+    tracks = p.get("tracks")
+    if not isinstance(tracks, dict):
+        tracks = _default_tracks()
+    for k, v in _default_tracks().items():
+        tracks.setdefault(k, v)
+    for k, v in _default_tracks()["t1_captions"].items():
+        tracks["t1_captions"].setdefault(k, v)
+    for k, v in _default_tracks()["a1_voice"].items():
+        tracks["a1_voice"].setdefault(k, v)
+    for k, v in _default_tracks()["a2_music"].items():
+        tracks["a2_music"].setdefault(k, v)
+    tracks.setdefault("v1", [])
+    # Hard rule: while the Pokemon-style dialogue box is drawing lines, the .ass
+    # caption track stays disabled so yellow subtitles never cover the HUD.
+    tracks["t1_captions"]["enabled"] = False
+    p["tracks"] = tracks
+    p.setdefault("updated_at", time.strftime("%Y-%m-%dT%H:%M:%S"))
+    return p
 
 
-def _restage(lines: list[dict], styled: list[dict]) -> list[dict]:
-    """Keep the script-verbatim beat lines, adopt the model's choreography proportionally."""
+def _load_project(pid: str) -> dict:
+    path = _project_path(pid)
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail=f"Project {pid} not found")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.loads(fh.read())
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Corrupt project.json: {e}")
+    return _ensure_project_shape(data)
+
+
+def _save_project(p: dict):
+    p["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    os.makedirs(_project_dir(p["id"]), exist_ok=True)
+    path = _project_path(p["id"])
+    tmp = f"{path}.{os.getpid()}.{time.time_ns()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(p, fh, indent=2, ensure_ascii=False)
+    # Windows can transiently lock the target (antivirus, a reader mid-close),
+    # so retry the atomic swap instead of failing the whole render.
+    last_error = None
+    for _ in range(25):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as e:
+            last_error = e
+            time.sleep(0.04)
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    raise last_error or RuntimeError(f"could not save {path}")
+
+
+def _list_projects() -> list[dict]:
     out = []
-    for idx, beat in enumerate(lines):
-        style = styled[int(idx * len(styled) / max(1, len(lines)))] if styled else beat
-        out.append({
-            **beat,
-            "character_id": style.get("character_id", beat["character_id"]),
-            "environment_id": style.get("environment_id", beat["environment_id"]),
-            "action": style.get("action", beat["action"]),
-            "scene_prompt": style.get("scene_prompt", beat["scene_prompt"]),
-            "camera": style.get("camera", beat["camera"]),
-            "transition": style.get("transition", beat["transition"]),
-        })
+    if not os.path.isdir(PROJECTS_DIR):
+        return out
+    for name in os.listdir(PROJECTS_DIR):
+        fp = os.path.join(PROJECTS_DIR, name, "project.json")
+        if not os.path.isfile(fp):
+            continue
+        try:
+            with open(fp, "r", encoding="utf-8") as fh:
+                p = _ensure_project_shape(json.loads(fh.read()))
+            row = {k: p.get(k) for k in
+                   ("id", "title", "niche", "topic", "status", "updated_at",
+                    "final_video", "visual_mode")}
+            row["beat_count"] = len(p.get("beats") or [])
+            row["characters"] = len(p.get("concept_art", {}).get("characters") or [])
+            out.append(row)
+        except Exception:
+            continue
+    out.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
     return out
 
 
-BEAT_PROMPT = """You are a Shorts director storyboarding a dark, cinematic pixel-art video.
-ART DIRECTION (must be implicit in every scene_prompt): high-detail 32-bit pixel art, Dead Cells
-and Octopath Traveler style, realistic human anatomy and expressive faces, detailed clothing
-folds, dramatic chiaroscuro rim lighting, rich hue-shifted shading, NOT minecraft, NOT voxel, NOT
-blocky, NOT chibi, no text.
-PASS 2: reread the spoken script below together with the LOCKED concept bible (already painted).
-Split the script into narration beats. A beat is EXACTLY ONE sentence (or one clause) copied
-verbatim from the script, in order: joining every narration_line with a space must reproduce the
-script word for word (do not paraphrase, merge or drop words).
-- Scripts of 80+ words: return 8-12 beats.
-- Shorter scripts: return exactly one beat per sentence, minimum 1 beat, maximum 12.
-
-LOCKED characters (use their ids exactly):
-{characters}
-
-LOCKED environments (use their ids exactly):
-{environments}
-
-For every beat choose:
-- character_id: the on-screen character's id from the locked list
-- environment_id: the location's id from the locked list
-- scene_prompt: MANDATORY. A literal, concrete, physical frame that acts out that exact
-  sentence right now: who is visible, what their body is doing, which objects are visible,
-  the shot size. No metaphors, no mood words, no narration, no titles, no on-screen text.
-  Read the sentence and depict the event it states.
-  Examples:
-  * narration "Isaac Newton slept under an apple tree." ->
-    scene_prompt "17th-century Isaac Newton in a long coat slumped asleep against the trunk of
-    a heavy apple tree, dappled daylight, wide shot"
-  * narration "An apple fell and hit his head." ->
-    scene_prompt "a red apple dropping from a branch and striking sleeping Newton on the head,
-    leaves shaking, medium shot"
-  * narration "He invented calculus by candlelight." ->
-    scene_prompt "Newton awake at a wooden desk at night, quill scratching equations onto
-    parchment beside a burning candle, close shot"
-  Never repeat the same scene_prompt for two beats; each one must show its own sentence.
-- action: a short physical verb phrase for that beat (animator shorthand)
-- camera: one of {cameras}   (the camera move while the sentence is spoken)
-- transition: one of {transitions}   (how this beat hands off to the next; last beat ignored)
-
-Stage every sentence literally on screen and vary the shots so consecutive beats never look
-identical. Keep the camera calm: slow push-ins, slow pull-outs and slow pans only, and reserve
-"micro_shake" for a single genuine impact beat (2px, 0.2 s). The art carries the drama - no speed
-lines, no punch-ins, no stacked effects.
-
-Script:
-\"\"\"{script}\"\"\"
-
-Return ONLY valid JSON:
-{{"beats": [{{"narration_line": "...", "character_id": "...", "environment_id": "...", "scene_prompt": "...", "action": "...", "camera": "...", "transition": "..."}}]}}"""
+def _music_files() -> list[str]:
+    files = []
+    if os.path.isdir(SHARED_DIR):
+        for name in sorted(os.listdir(SHARED_DIR)):
+            if name.lower().endswith((".mp3", ".wav", ".m4a", ".ogg")):
+                files.append("/shared/" + name)
+    return files
 
 
-def _beats_are_locked(beats, script: str) -> bool:
-    """True when stored beats cover the script verbatim and carry a full literal shot list."""
-    if not isinstance(beats, list) or not beats:
-        return False
-    if _word_coverage([b for b in beats if isinstance(b, dict)], script) < 0.995:
-        return False
-    for b in beats:
-        if not isinstance(b, dict):
-            return False
-        if not (b.get("character_id") and b.get("environment_id")):
-            return False
-        if len(" ".join(str(b.get("scene_prompt") or "").split())) < 24:
-            return False
-        if b.get("camera") not in CAMERAS:
-            return False
-        if b.get("transition") not in media_engine.XFADE_TRANSITIONS:
-            return False
-    return True
+def _public_project(p: dict) -> dict:
+    p = _ensure_project_shape(p)
+    p["final_video_url"] = p.get("final_video") or ""
+    p["music_files"] = _music_files()
+    return p
 
 
-def _request_beats(client: OpenAI, script: str, concept: dict) -> list[dict]:
-    """One DeepSeek call rereading the script against the locked concept bible."""
-    prompt = BEAT_PROMPT.format(
-        characters=json.dumps(concept["characters"], ensure_ascii=False),
-        environments=json.dumps(concept["environments"], ensure_ascii=False),
-        cameras="|".join(CAMERAS),
-        transitions="|".join(media_engine.XFADE_TRANSITIONS),
-        script=script,
-    )
-    res = client.chat.completions.create(
-        model="deepseek-chat",
-        messages=[{"role": "user", "content": prompt}],
-        response_format={"type": "json_object"},
-    )
-    data = json.loads(res.choices[0].message.content)
-    raw = data.get("beats") if isinstance(data, dict) else None
-    return raw if isinstance(raw, list) else []
+def _chat_json(system: str, user: str, max_tokens: int = 4096):
+    client = _deepseek_client()
+    if client is None:
+        return None
+    try:
+        res = client.chat.completions.create(
+            model="deepseek-chat",
+            temperature=0.65,
+            max_tokens=max_tokens,
+            response_format={"type": "json_object"},
+            messages=[{"role": "system", "content": system},
+                      {"role": "user", "content": user}],
+        )
+        text = (res.choices[0].message.content or "").strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+            text = re.sub(r"\s*```$", "", text)
+        start, end = text.find("{"), text.rfind("}")
+        if start >= 0 and end > start:
+            text = text[start:end + 1]
+        data = json.loads(text)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
 
 
-def _plan_beats(script: str, raw_beats=None, concept=None) -> list[dict]:
-    """Validate raw beats into narration-synced, concept-locked, literal-scene beats.
+def _snap(c, fallback="#fafdff"):
+    try:
+        return pe.snap_to_bubblegum(c or fallback)
+    except Exception:
+        return fallback
 
-    Short scripts keep one beat per sentence (minimum 1); scripts of 80+ words are
-    required to land on 8-12 beats. A paraphrased model answer is re-staged onto
-    the verbatim sentence lines instead of being accepted.
+
+def _norm_action(raw) -> str:
+    s = str(raw or "").strip().lower()
+    keys = ("walk", "run", "move", "step", "stride", "pace", "cross", "approach", "flee", "dash")
+    if any(k in s for k in keys):
+        return "walk"
+    return "idle"
+
+
+def _norm_facing(raw, idx: int = 0) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ("left", "l", "west"):
+        return "left"
+    if s in ("right", "r", "east"):
+        return "right"
+    return "left" if idx % 2 else "right"
+
+
+def _norm_mood(raw, fallback="talking") -> str:
+    s = str(raw or "").strip().lower()
+    if s in pe.MOODS:
+        return s
+    for m in pe.MOODS:
+        if m in s:
+            return m
+    return fallback if fallback in pe.MOODS else "talking"
+
+
+def _norm_tile(raw, idx: int = 0) -> list[int]:
+    if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+        try:
+            u = int(round(float(raw[0])))
+            v = int(round(float(raw[1])))
+            return [int(_clamp(u, 0, 4)), int(_clamp(v, 0, 4))]
+        except Exception:
+            pass
+    if isinstance(raw, dict):
+        try:
+            u = int(round(float(raw.get("x", raw.get("u", 2)))))
+            v = int(round(float(raw.get("y", raw.get("v", 2)))))
+            return [int(_clamp(u, 0, 4)), int(_clamp(v, 0, 4))]
+        except Exception:
+            pass
+    path = [(1, 3), (3, 2), (2, 1), (3, 3), (1, 1)]
+    u, v = path[idx % len(path)]
+    return [u, v]
+
+
+def _sanitize_blueprint(raw, biome: str = "cosmos") -> list[dict]:
+    """Sanitise legacy planning blueprints (planning metadata ONLY).
+
+    The Godot 4.8 stage derives every scene from the literal narrator sentence
+    (`stage_engine.py`), never from blueprints, and it never draws text labels.
+    Blueprints are kept on the project purely as an audit trail of Pass 1.
     """
-    script = (script or "").strip()
-    if not script:
-        return []
-    concept = _normalize_concept(concept)
-    fallback = _deterministic_beats(script, concept)
-    raw = raw_beats if isinstance(raw_beats, list) else []
-    cleaned = []
-    for idx, item in enumerate(raw):
+    items = raw if isinstance(raw, list) else []
+    out = []
+    for item in items[:6]:
         if not isinstance(item, dict):
             continue
-        line = str(item.get("narration_line", "")).strip()
-        if not line:
-            continue
-        cleaned.append({"narration_line": line, **_sanitize_beat(item, idx, concept)})
-    word_total = len(_norm_words(script))
-    if not (1 <= len(cleaned) <= BEAT_MAX):
-        return fallback
-    if len(cleaned) < BEAT_MIN and word_total >= SHORT_SCRIPT_WORDS:
-        # A full-length narration needs the 8-12 shot cadence; the sentence split is richer.
-        return fallback
-    if word_total < SHORT_SCRIPT_WORDS and len(cleaned) != len(fallback):
-        # Short script: exactly one literal beat per spoken sentence, so every scene maps
-        # 1:1 to a whole sentence. Keep the model's staging on the verbatim lines.
-        return _restage(fallback, cleaned) or fallback
-    if _word_coverage(cleaned, script) < 0.995:
-        # The model paraphrased: keep its choreography but restore the verbatim script lines.
-        return _restage(fallback, cleaned) or fallback
-    return cleaned
-
-
-CONCEPT_PROMPT = """You are the art director of a dark, cinematic pixel-art Shorts channel.
-Read the ENTIRE spoken script once and design the persistent cast and world so every shot of the
-video looks like the same production.
-
-ART DIRECTION for every visual_dna: high-detail 32-bit pixel art, Dead Cells and Octopath
-Traveler style, realistic human anatomy and expressive faces, detailed clothing folds,
-dramatic chiaroscuro rim lighting, rich hue-shifted shading, NOT minecraft, NOT voxel, NOT
-blocky, NOT chibi, no text. No flat pastel palette.
-
-Title: {title}
-Niche: {niche}
-
-Rules:
-- 2-4 characters. visual_dna must be a locked, reusable description: exact age/build, hair,
-  face, outfit, colours, props. Never write camera or action here.
-- 1-3 environments. visual_dna must be a locked, reusable description: exact architecture,
-  lighting, weather, time of day and colour palette.
-- Give each asset a unique integer seed (1001, 1002... for characters; 2001, 2002... for
-  environments).
-
-Script:
-\"\"\"{script}\"\"\"
-
-Return ONLY valid JSON:
-{{"characters": [{{"id": "char_1", "name": "...", "visual_dna": "...", "seed": 1001}}],
-  "environments": [{{"id": "env_1", "name": "...", "visual_dna": "...", "seed": 2001}}]}}"""
-
-_ENV_HINTS = (
-    (("ocean", "sea", "fish", "angler", "shark", "reef", "underwater", "marine"),
-     "the deep-sea trench", "abyssal darkness pierced by bioluminescent teal glow, "
-     "coral towers, drifting particles, no surface light"),
-    (("space", "nasa", "planet", "orbit", "rocket", "asteroid", "moon"),
-     "the orbital station", "scuffed white NASA panels, hard vacuum black and starfield, "
-     "cold blue instrument glow, warning orange accents"),
-    (("bank", "vault", "heist", "gold", "robbery", "safe", "money"),
-     "the bank vault", "steel walls, stacked gold bars, one swinging pendant lamp, "
-     "deep navy shadow with amber highlights"),
-    (("lab", "scientist", "experiment", "dna", "chemical", "research"),
-     "the underground lab", "stainless benches, bubbling glassware, magenta and cyan "
-     "liquid glow, humming fluorescent tubes"),
-    (("castle", "king", "queen", "knight", "medieval", "dragon", "throne"),
-     "the castle hall", "torchlit stone, banners, heavy oak throne, warm firelight "
-     "against cold blue shadows"),
-    (("desert", "sand", "dune", "pyramid", "egypt", "camel"),
-     "the desert ruin", "bleached sandstone, heat haze, blazing gold sky, long violet shadows"),
-    (("city", "street", "neon", "cyber", "alley", "rooftop"),
-     "the neon alley", "rain-slick concrete, vertical holographic signs, pink and cyan "
-     "rim light, steam from grates"),
-    (("forest", "jungle", "cave", "island", "tree"),
-     "the overgrown forest", "mossy ruins, root tangles, dappled emerald light, "
-     "faint golden fireflies"),
-)
-
-
-def _heuristic_concept(project: dict, script: str) -> dict:
-    """Offline Pass 1 fallback when DeepSeek is unavailable: keyword-derived bible."""
-    low = f"{project.get('title', '')} {project.get('topic', '')} {script}".lower()
-    env_name, env_dna = "the recurring world", (
-        "consistent lighting, architecture, weather and colour palette in every shot")
-    for keys, name, dna in _ENV_HINTS:
-        if any(k in low for k in keys):
-            env_name, env_dna = name, dna
-            break
-    return {
-        "characters": [{
-            "id": "char_1", "name": "the narrator",
-            "visual_dna": ("a sharp-eyed narrator in their late twenties wearing a weathered "
-                           "hooded teal coat over a cream shirt, short dark hair, haggard "
-                           "expressive face, detailed clothing folds, chiaroscuro rim light, "
-                           "realistic human anatomy"),
-            "seed": 1001,
-        }],
-        "environments": [{"id": "env_1", "name": env_name, "visual_dna": env_dna, "seed": 2001}],
-    }
-
-
-
-def _beat_durations(beats: list[dict], words, voice_dur: float, xfade: float = XFADE_DUR) -> list[float]:
-    """Clip lengths that land every scene cut on the narrator's exact words.
-
-    Beat narration is aligned token-by-token against edge-tts WordBoundary stamps
-    (punctuation/case-insensitive, difflib sequence match), so `starts[i]` is the
-    real spoken start of beat i. With an xfade overlap of XFADE_DUR, the transition
-    into beat i runs [starts[i] - xfade, starts[i]]: it finishes exactly as the
-    first word of that sentence is spoken. The final clip is extended to the true
-    voiceover end, so the stitched timeline is exactly as long as the narration.
-    """
-    n = len(beats)
-    if n == 0:
-        return []
-    voice_dur = max(1.0, float(voice_dur))
-    xfade = max(0.0, float(xfade))
-    beat_tokens = [_norm_words(str(b.get("narration_line", ""))) for b in beats]
-    flat = [tok for toks in beat_tokens for tok in toks]
-
-    stamps: list[tuple[str, float, float]] = []
-    for w in words if isinstance(words, list) else []:
+        kind = str(item.get("kind") or item.get("type") or "").strip().lower()
+        if kind not in BP_KINDS:
+            kind = BP_KINDS[0]
+        pos = item.get("pos") or item.get("position") or [135, 185]
         try:
-            start = float(w[0])
-            end = float(w[1])
-            text = str(w[2]) if len(w) > 2 else ""
-        except (TypeError, ValueError, IndexError):
+            px = round(min(246.0, max(24.0, float(pos[0]))), 1)
+            py = round(min(330.0, max(36.0, float(pos[1]))), 1)
+        except Exception:
+            px, py = 135.0, 185.0
+        b = {"kind": kind, "pos": [px, py]}
+        for key in ("size", "radius", "length", "width", "height", "count", "tilt",
+                    "phase", "speed", "seed"):
+            if key in item:
+                try:
+                    b[key] = float(_clamp(float(item[key]), -500, 500))
+                except Exception:
+                    pass
+        colors = item.get("colors") or item.get("palette") or item.get("colours")
+        if isinstance(colors, (list, tuple)) and colors:
+            b["colors"] = [_snap(c) for c in colors[:4]]
+        for ck in ("primary", "highlight", "secondary", "shadow", "accent", "color"):
+            if item.get(ck):
+                b[ck] = _snap(item.get(ck))
+        out.append(b)
+    return out
+
+
+_BIOME_ALIASES = {
+    "space": "cosmos", "cosmic": "cosmos", "nebula": "cosmos", "quasar": "cosmos",
+    "galaxy": "cosmos", "stars": "cosmos", "void": "cosmos",
+    "abyss": "ocean", "underwater": "ocean", "deep_sea": "ocean", "sea": "ocean",
+    "trench": "ocean", "ocean": "ocean", "coral": "ocean",
+    "street": "alley", "city": "alley", "london": "alley", "alleyway": "alley", "alley": "alley",
+    "library": "study", "lab": "study", "laboratory": "study", "office": "study",
+    "desk": "study", "study": "study",
+    "woods": "forest", "jungle": "forest", "trees": "forest", "forest": "forest",
+    "dungeon": "castle", "throne": "castle", "fortress": "castle", "castle": "castle",
+    "harbor": "dock", "harbour": "dock", "pier": "dock", "ship": "dock", "port": "dock",
+    "dock": "dock",
+    "microscope": "micro", "cell": "micro", "petri": "micro", "molecule": "micro", "micro": "micro",
+}
+_STAGE_BIOMES = ("cosmos", "ocean", "micro", "alley", "study", "forest", "castle", "dock")
+
+
+def _resolve_biome(raw, default: str = "study") -> str:
+    s = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if s in _STAGE_BIOMES:
+        return s
+    if s in _BIOME_ALIASES:
+        return _BIOME_ALIASES[s]
+    for b in _STAGE_BIOMES:
+        if b in s:
+            return b
+    return default if default in _STAGE_BIOMES else "study"
+
+
+_CHAR_THEMES = {
+    "alley": [
+        ("char_1", "INSPECTOR", "detective", "#430067", "#234975", "#ffd100", "lamp", "deadpan"),
+        ("char_2", "RIPPER", "shadow_figure", "#002859", "#000000", "#ff2674", "letter", "smug"),
+    ],
+    "cosmos": [
+        ("char_1", "VEGA", "scientist", "#00b8d4", "#002859", "#fff36b", "book", "shocked"),
+        ("char_2", "ORION", "soldier", "#ff2674", "#234975", "#fafdff", "sword", "deadpan"),
+    ],
+    "abyss": [
+        ("char_1", "DIVER", "scientist", "#007899", "#002859", "#bfff3c", "lamp", "shocked"),
+    ],
+    "micro": [
+        ("char_1", "DR. PETRI", "scientist", "#76428a", "#430067", "#ffd100", "flask", "smug"),
+    ],
+    "forest": [
+        ("char_1", "RANGER", "civilian", "#10d275", "#007899", "#ffd100", "book", "talking"),
+    ],
+    "castle": [
+        ("char_1", "THE KING", "king", "#430067", "#8f563b", "#ffd100", "sword", "smug"),
+        ("char_2", "HERALD", "civilian", "#234975", "#8b93a6", "#ff80a4", "letter", "deadpan"),
+    ],
+    "dock": [
+        ("char_1", "CAPTAIN", "soldier", "#234975", "#002859", "#ffd100", "lamp", "deadpan"),
+    ],
+    "study": [
+        ("char_1", "SCHOLAR", "civilian", "#234975", "#430067", "#ffd100", "book", "talking"),
+    ],
+}
+
+_ENV_NAMES = {
+    "alley": "FOGGY ALLEY", "cosmos": "QUASAR CORE", "abyss": "ABYSS TRENCH",
+    "micro": "PETRI WORLD", "study": "QUIET STUDY", "forest": "DEEP FOREST",
+    "castle": "STONE HALL", "dock": "HARBOR DOCK",
+}
+
+
+def _heuristic_concept(topic: str, niche: str) -> dict:
+    biome = research_facts.detect_biome(topic, niche)
+    chars = []
+    for cid, name, arch, primary, secondary, accent, prop, mood in _CHAR_THEMES.get(biome, _CHAR_THEMES["study"]):
+        chars.append({
+            "id": cid, "name": name, "archetype": arch,
+            "primary": _snap(primary), "secondary": _snap(secondary), "accent": _snap(accent),
+            "prop": prop, "mood": mood, "seed": _stable_int(topic, biome, cid) % 100000,
+            "visual_dna": f"{arch} {name}; {primary}/{secondary} with {accent} accent; prop {prop}",
+            "rev": 0, "image_src": "", "art_error": "",
+        })
+    insp = research_facts.fetch_visual_inspiration(topic, niche)
+    envs = [{
+        "id": "env_1", "name": _ENV_NAMES.get(biome, biome.upper()), "biome": biome,
+        "blueprint": _sanitize_blueprint([], biome),
+        "seed": _stable_int(topic, biome, "env") % 100000,
+        "visual_dna": insp.replace("\n", " | "),
+        "rev": 0, "image_src": "", "art_error": "",
+    }]
+    return {"characters": chars, "environments": envs, "warning": ""}
+
+
+def _normalize_concept(raw, topic: str, niche: str) -> dict:
+    fallback = _heuristic_concept(topic, niche)
+    raw = raw if isinstance(raw, dict) else {}
+    chars_in = raw.get("characters") if isinstance(raw.get("characters"), list) else []
+    envs_in = raw.get("environments") if isinstance(raw.get("environments"), list) else []
+    chars, seen = [], set()
+    for i, ch in enumerate(chars_in[:4]):
+        if not isinstance(ch, dict):
             continue
-        for tok in (_norm_words(text) or ["_"]):
-            stamps.append((tok, start, max(start, end)))
+        cid = re.sub(r"[^a-zA-Z0-9_]", "_", str(ch.get("id") or f"char_{i + 1}"))[:24] or f"char_{i + 1}"
+        if cid in seen:
+            cid = f"{cid}_{i}"
+        seen.add(cid)
+        arch = str(ch.get("archetype") or ch.get("role") or "civilian").strip().lower()
+        arch = pe._ARCH_ALIASES.get(arch, arch if arch in pe.ARCHETYPES else "civilian")
+        prop = str(ch.get("prop") or "").strip().lower()
+        prop = pe._PROP_ALIASES.get(prop, prop if prop in pe.PROPS else None)
+        base = fallback["characters"][i % len(fallback["characters"])]
+        chars.append({
+            "id": cid,
+            "name": str(ch.get("name") or base["name"]).strip()[:24] or base["name"],
+            "archetype": arch,
+            "primary": _snap(ch.get("primary") or base["primary"]),
+            "secondary": _snap(ch.get("secondary") or base["secondary"]),
+            "accent": _snap(ch.get("accent") or base["accent"]),
+            "prop": prop,
+            "mood": _norm_mood(ch.get("mood"), base.get("mood", "talking")),
+            "seed": int(ch.get("seed") or (_stable_int(topic, cid) % 100000)),
+            "visual_dna": str(ch.get("visual_dna") or "").strip()[:280],
+            "rev": int(ch.get("rev", 0)),
+            "image_src": str(ch.get("image_src") or ""),
+            "art_error": "",
+        })
+    if not chars:
+        chars = fallback["characters"]
+    envs, seen = [], set()
+    for i, env in enumerate(envs_in[:3]):
+        if not isinstance(env, dict):
+            continue
+        eid = re.sub(r"[^a-zA-Z0-9_]", "_", str(env.get("id") or f"env_{i + 1}"))[:24] or f"env_{i + 1}"
+        if eid in seen:
+            eid = f"{eid}_{i}"
+        seen.add(eid)
+        biome = _resolve_biome(env.get("biome") or env.get("name"), "study")
+        envs.append({
+            "id": eid,
+            "name": str(env.get("name") or biome.upper()).strip()[:28] or biome.upper(),
+            "biome": biome,
+            "blueprint": _sanitize_blueprint(env.get("blueprint"), biome),
+            "seed": int(env.get("seed") or (_stable_int(topic, eid) % 100000)),
+            "visual_dna": str(env.get("visual_dna") or "").strip()[:280],
+            "rev": int(env.get("rev", 0)),
+            "image_src": str(env.get("image_src") or ""),
+            "art_error": "",
+        })
+    if not envs:
+        envs = fallback["environments"]
+    for ch in chars:
+        if not ch.get("visual_dna"):
+            ch["visual_dna"] = (f"{ch['archetype']} {ch['name']}; {ch['primary']}/{ch['secondary']} "
+                                f"with {ch['accent']} accent; prop {ch.get('prop') or 'none'}")
+    for env in envs:
+        if not env.get("visual_dna"):
+            env["visual_dna"] = f"{env['biome']} biome; " + ", ".join(b["kind"] for b in env["blueprint"])
+    return {"characters": chars, "environments": envs, "warning": ""}
 
-    starts: list[float | None] = []
-    if flat and stamps:
-        import difflib
 
-        matcher = difflib.SequenceMatcher(None, flat, [s[0] for s in stamps], autojunk=False)
-        matched: dict[int, int] = {}
-        for a, b, size in matcher.get_matching_blocks():
-            for k in range(size):
-                matched[a + k] = b + k
-        if len(matched) >= max(1, int(0.6 * len(flat))):
-            cursor = 0
-            for toks in beat_tokens:
-                hits = [matched[cursor + k] for k in range(len(toks)) if (cursor + k) in matched]
-                cursor += len(toks)
-                starts.append(stamps[min(hits)][1] if hits else None)
-            if any(s is not None for s in starts):
-                # WordBoundary stamps are absolute in the mp3, and the voice is mixed at
-                # output t=0, so the cut times are too - never subtract the first stamp
-                # or every scene change drifts early by that lead-in silence.
-                starts = [None if s is None else max(0.0, float(s)) for s in starts]
-                starts[0] = 0.0
-                for i in range(1, n):
-                    if starts[i] is None:
-                        remaining = sum(len(t) for t in beat_tokens[i:]) or 1
-                        share = len(beat_tokens[i]) / float(remaining)
-                        starts[i] = starts[i - 1] + max(0.2, (voice_dur - starts[i - 1]) * share)
-                starts = [min(float(s), max(0.0, voice_dur - 0.05)) for s in starts]
-                for i in range(1, n):
-                    starts[i] = max(starts[i], starts[i - 1] + 0.05)
-            else:
-                starts = []
-    if not starts:
-        # No usable WordBoundary stamps: fall back to proportional word timing.
-        counts = [max(1, len(toks)) for toks in beat_tokens]
-        total = sum(counts) or 1
-        starts = []
-        acc = 0
-        for cnt in counts:
-            starts.append(voice_dur * acc / total)
-            acc += cnt
-        starts[0] = 0.0
-
-    if n == 1:
-        return [round(max(0.9, voice_dur), 3)]
-    # xfade geometry (see media_engine.compile_timeline): the transition into clip i
-    # starts at S(i-1) - i*xfade and lasts xfade, where S(k)=d0+...+dk. For that
-    # transition to END exactly on starts[i] we need S(i-1) = starts[i] + (i-1)*xfade,
-    # which gives d0 = starts[1] and d_i = starts[i+1] - starts[i] + xfade (i >= 1).
-    durs = [round(max(0.9, float(starts[1])), 3)]
-    for i in range(1, n - 1):
-        durs.append(round(max(0.9, float(starts[i + 1]) - float(starts[i]) + xfade), 3))
-    # The last clip must carry the overlap into the final scene AND run to voice end.
-    prev_out = max(0.0, float(starts[-1]) - xfade)
-    durs.append(round(max(0.9, voice_dur - prev_out), 3))
-    return durs
+CONCEPT_ART_PROVIDER = "cc0-godot-assets"
+_CONCEPT_LAND_TILES = ("alley", "study", "forest", "castle", "dock")
+_CONCEPT_WORLD_CREATURE = {"abyss": "anglerfish", "ocean": "anglerfish",
+                           "cosmos": "quasar", "micro": "planet"}
+_CONCEPT_CREATURE_TOKENS = (
+    ("anglerfish", ("anglerfish", "angler", "esca")),
+    ("shark", ("shark", "sharks")),
+    ("whale", ("whale", "whales")),
+    ("jellyfish", ("jellyfish", "jelly")),
+    ("octopus", ("octopus", "squid")),
+    ("turtle", ("turtle", "turtles")),
+    ("submarine", ("submarine",)),
+    ("quasar", ("quasar", "quasars")),
+    ("black_hole", ("blackhole", "singularity")),
+    ("rocket", ("rocket", "spacecraft", "spaceship", "shuttle")),
+    ("satellite", ("satellite", "probe", "telescope")),
+    ("comet", ("comet", "meteor", "asteroid")),
+    ("fish", ("fish", "fused", "bait", "minnow", "school")),
+    ("planet", ("planet", "planets")),
+    ("star", ("star", "stars")),
+)
 
 
 def _concept_dir(pid: str) -> str:
-    d = os.path.join("projects", pid, "concept")
+    d = os.path.join(_project_dir(pid), "concept")
     os.makedirs(d, exist_ok=True)
     return d
 
 
-def _art_seed(value, offset: int = 0) -> int:
-    """Stable, positive seed: the locked character seed keeps the cast looking identical."""
+def _norm_arch(raw) -> str:
+    a = str(raw or "civilian").strip().lower()
+    aliases = getattr(pe, "_ARCH_ALIASES", {}) or {}
+    a = aliases.get(a, a)
+    return a if a in pe.ARCHETYPES else "civilian"
+
+
+def _load_asset_image(name: str):
+    path = os.path.join(asset_pack.ASSETS_DIR, name or "")
+    if not name or not os.path.isfile(path):
+        return None
     try:
-        return abs(int(value) + int(offset) * 7) % 2147483646 + 1
-    except (TypeError, ValueError):
-        return random.randint(1, 2147483646)
+        return Image.open(path).convert("RGBA")
+    except Exception:
+        return None
 
 
-def _concept_prompt(character: dict | None, environment: dict | None, scene: str = "",
-                    extra: str = "") -> str:
-    """Compose one AI prompt from the locked visual DNA + the beat's literal scene."""
-    parts = []
-    if character:
-        parts.append(f"The character: {character.get('visual_dna') or character.get('name')}.")
-    if environment:
-        parts.append(f"Location: {environment.get('visual_dna') or environment.get('name')}.")
-    if scene:
-        parts.append(f"The scene to paint exactly: {str(scene).strip().rstrip('.')}.")
-    if extra:
-        parts.append(extra)
-    parts.append("One cinematic 9:16 frame, character fully visible, no lettering.")
-    parts.append(pixel_engine.ART_STYLE + ".")
-    return " ".join(parts)
+def _actor_sheet_img(ch: dict, arch: str):
+    slug = re.sub(r"[^a-z0-9_]+", "_", str(ch.get("name") or "").strip().lower()).strip("_")
+    for cand in (f"actor_{slug}.png" if slug else "", f"actor_{arch}.png"):
+        img = _load_asset_image(cand)
+        if img is not None:
+            return img
+    spec = {"primary": ch.get("primary"), "secondary": ch.get("secondary"),
+            "accent": ch.get("accent")}
+    return asset_pack.build_actor_sheet(arch, spec)
 
 
-def _paint_concept_asset(pid: str, asset: dict, kind: str, draft: bool = False) -> dict:
-    """Paint one locked reference frame into projects/{pid}/concept/{id}.png."""
-    out_png = os.path.join(_concept_dir(pid), f"{asset['id']}.png")
-    is_char = kind == "character"
-    prompt = _concept_prompt(
-        asset if is_char else None,
-        None if is_char else asset,
-        extra=("Full-body character reference, the entire figure from head to toe, standing and "
-               "facing the camera, centered, plain dark backdrop."
-               if is_char else
-               "Wide establishing shot of the empty location, no people, no characters."),
-    )
-    res = pixel_engine.generate_pixel_art(prompt, _art_seed(asset.get("seed")), out_png,
-                                         is_sprite=is_char,
-                                         prefer_tier=3 if draft else None)
-    if not res.get("ok"):
-        # One retry with a nudged seed: the locked DNA keeps the design identical.
-        res = pixel_engine.generate_pixel_art(prompt, _art_seed(asset.get("seed"), 3), out_png,
-                                              is_sprite=is_char,
-                                              prefer_tier=3 if draft else None)
-    asset["rev"] = int(asset.get("rev") or 0) + 1
-    if res.get("ok") and os.path.exists(out_png):
-        asset["image_src"] = f"/projects/{pid}/concept/{asset['id']}.png?v={asset['rev']}"
-        asset["art_error"] = ""
-    else:
-        asset["art_error"] = res.get("error", "pixel art failed")
-    asset["art_provider"] = res.get("provider", "")
-    asset["art_backend"] = res.get("backend", "")
-    asset["art_tier"] = res.get("tier", -1)
-    return asset
+def _creature_sheet_img(kind: str):
+    kind = str(kind or "").strip().lower()
+    if not kind:
+        return None
+    img = _load_asset_image(f"creature_{kind}.png")
+    if img is not None:
+        return img
+    spec = asset_pack.CREATURE_SHEETS.get(kind)
+    if not spec:
+        return None
+    fw, fh, fn = spec
+    sheet = Image.new("RGBA", (fw * 4, fh), (0, 0, 0, 0))
+    for f in range(4):
+        sheet.alpha_composite(asset_pack.snap_image(fn(f)), (f * fw, 0))
+    return sheet
 
 
-def _render_beat_clips(pid: str, beats: list[dict], durs: list[float], media_dir: str,
-                       concept: dict,
-                       pct_base: int = 20, pct_span: int = 65,
-                       draft: bool = False) -> list[dict]:
-    """Threaded: paint each beat from the locked DNA, then add the camera move.
-
-    Beat frame = character.visual_dna + environment.visual_dna + that sentence's
-    literal scene_prompt, painted with the character's seed so the cast stays
-    visually identical for the whole video. If every AI tier fails the build stops
-    with the provider error; there is no code-drawn or stock fallback.
-    """
-    total = len(beats)
-    ordered: list[dict | None] = [None] * total
-    done_count = 0
-    chars = {c["id"]: c for c in concept["characters"]}
-    envs = {e["id"]: e for e in concept["environments"]}
-    beat_dir = os.path.join("projects", pid, "beats")
-    os.makedirs(beat_dir, exist_ok=True)
-
-    def _worker(idx: int, beat: dict):
-        char = chars.get(beat.get("character_id")) or concept["characters"][0]
-        env = envs.get(beat.get("environment_id")) or concept["environments"][0]
-        scene = beat.get("scene_prompt") or beat.get("action", "")
-        prompt = _concept_prompt(char, env, scene)
-        art_png = os.path.join(beat_dir, f"art_{idx}.png")
-        art = pixel_engine.generate_pixel_art(prompt, _art_seed(char.get("seed"), idx), art_png,
-                                              prefer_tier=3 if draft else None)
-        if not art.get("ok"):
-            raise HTTPException(status_code=502, detail=art.get("error") or "pixel art failed")
-        clip = pixel_engine.render_beat_clip_from_art(
-            art_png, beat.get("camera"), durs[idx],
-            os.path.join(media_dir, f"clip_{idx}.mp4"), idx, fast=draft,
-        )
-        if not clip["ok"]:
-            raise HTTPException(status_code=500, detail=clip["error"])
-        return idx, beat, char, env, art, clip
-
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        futures = [executor.submit(_worker, idx, beat) for idx, beat in enumerate(beats)]
-        for fut in as_completed(futures):
-            idx, beat, char, env, art, clip = fut.result()
-            ordered[idx] = {
-                "id": f"clip_{idx + 1}",
-                "role": "flow_hero" if idx == 0 else "filler",
-                "prompt": (f"{beat.get('action', '')} | {char.get('name', char['id'])} in "
-                           f"{env.get('name', env['id'])} | {beat['narration_line'][:90]}"),
-                "type": "video",
-                "src": f"/projects/{pid}/media/clip_{idx}.mp4",
-                "keyframe_src": f"/projects/{pid}/media/keyframe_{idx}.jpg",
-                "duration": durs[idx],
-                "trim_in": 0.0,
-                "transition": beat["transition"],
-                "narration_line": beat["narration_line"],
-                "scene_prompt": beat.get("scene_prompt", ""),
-                "camera": beat.get("camera", "zoom_in"),
-                "character_id": char["id"],
-                "environment_id": env["id"],
-                "art_provider": art.get("provider", ""),
-                "art_backend": art.get("backend", ""),
-                "art_tier": art.get("tier", -1),
-            }
-            with _PROGRESS_LOCK:
-                done_count += 1
-                pct = pct_base + int(pct_span * done_count / max(1, total))
-                PROGRESS[pid] = {
-                    "pct": pct,
-                    "step": f"Painting + animating beat {done_count}/{total} (AI pixel art)...",
-                }
-    return [c for c in ordered if c]
-
-
-
-def _extract_concept(client: OpenAI, project: dict, script: str) -> dict:
-    """Pass 1: DeepSeek reads the whole script once and returns the visual bible."""
-    prompt = CONCEPT_PROMPT.format(
-        title=project.get("title", "Untitled"),
-        niche=project.get("niche", "Mystery & Suspense"),
-        script=script,
-    )
-    res = client.chat.completions.create(
-        model="deepseek-chat",
-        messages=[{"role": "user", "content": prompt}],
-        response_format={"type": "json_object"},
-    )
-    data = json.loads(res.choices[0].message.content)
-    concept = _normalize_concept(data)
-    seen: set[str] = set()
-    for idx, char in enumerate(concept["characters"]):
-        char["id"] = re.sub(r"[^A-Za-z0-9_]+", "_", str(char.get("id") or f"char_{idx + 1}"))
-        while char["id"] in seen:
-            char["id"] = f"{char['id']}_{idx + 1}"
-        seen.add(char["id"])
-        char["seed"] = _art_seed(char.get("seed") or 1001 + idx)
-        char["visual_dna"] = str(char.get("visual_dna") or char.get("name") or "the protagonist")
-    for idx, env in enumerate(concept["environments"]):
-        env["id"] = re.sub(r"[^A-Za-z0-9_]+", "_", str(env.get("id") or f"env_{idx + 1}"))
-        while env["id"] in seen:
-            env["id"] = f"{env['id']}_{idx + 1}"
-        seen.add(env["id"])
-        env["seed"] = _art_seed(env.get("seed") or 2001 + idx)
-        env["visual_dna"] = str(env.get("visual_dna") or env.get("name") or "the world")
-    concept["characters"] = concept["characters"][:4]
-    concept["environments"] = concept["environments"][:3]
-    return concept
-
-
-def plan_concept_art_for(project: dict, force: bool = False,
-                         pct_base: int = 4, pct_span: int = 14,
-                         draft: bool = False) -> dict:
-    """Pass 1 end-to-end: build the bible (if needed) and paint every missing PNG."""
-    script = (project.get("script") or project.get("ai_draft") or "").strip()
-    if not script:
-        raise HTTPException(status_code=400,
-                            detail="Write or generate a script before planning concept art.")
-    pid = project["id"]
-    existing = project.get("concept_art") or {}
-    have_bible = bool(existing.get("characters") and existing.get("environments"))
-    if force or not have_bible:
-        try:
-            concept = _extract_concept(get_client(), project, script)
-        except Exception as e:
-            traceback.print_exc()
-            concept = _heuristic_concept(project, script)
-            concept["warning"] = f"Concept bible fell back to keywords: {e!r}"[:300]
-        project["concept_art"] = concept
-        project["beats"] = _plan_beats(script, project.get("beats"), concept)
-        save_project(project)
-    else:
-        concept = _normalize_concept(existing)
-
-    # A very short script is a single moment: one character and one world is the
-    # honest minimum, and it keeps a 1-sentence smoke render to three real AI
-    # frames instead of a needless 4-6 card bible.
-    if len(_norm_words(script)) < 12:
-        concept["characters"] = concept["characters"][:1]
-        concept["environments"] = concept["environments"][:1]
-
-    assets = [("character", a) for a in concept["characters"]] + \
-             [("environment", a) for a in concept["environments"]]
-    pending = []
-    for kind, asset in assets:
-        out_png = os.path.join(_concept_dir(pid), f"{asset['id']}.png")
-        if not force and os.path.exists(out_png) and asset.get("image_src"):
+def _match_creature_text(text: str, allow_generic: bool) -> str:
+    text = str(text or "").lower()
+    toks = set(re.findall(r"[a-z0-9]+", text))
+    for kind, keys in _CONCEPT_CREATURE_TOKENS:
+        if kind in ("fish", "star", "planet") and not allow_generic:
             continue
-        pending.append((kind, asset))
-    errors = []
-    done = 0
+        if kind == "black_hole" and "black hole" in text:
+            return kind
+        if any(k in toks for k in keys):
+            return kind
+    return ""
 
-    def _paint_job(kind: str, asset: dict):
+
+def _char_creature_kind(ch: dict, biomes) -> str:
+    explicit = str(ch.get("creature") or ch.get("kind") or ch.get("species") or "").strip().lower()
+    if explicit in asset_pack.CREATURE_SHEETS:
+        return explicit
+    biomes = [str(b or "").strip().lower() for b in (biomes or [])]
+    hero_biome = next((b for b in biomes if b in _CONCEPT_WORLD_CREATURE), "")
+    allow_generic = bool(hero_biome)
+    found = (_match_creature_text(ch.get("name"), allow_generic)
+             or _match_creature_text(ch.get("visual_dna"), allow_generic))
+    if found:
+        return found
+    return _CONCEPT_WORLD_CREATURE.get(hero_biome, "")
+
+
+def _portrait64(frame) -> Image.Image:
+    frame = frame.convert("RGBA")
+    w, h = max(1, frame.width), max(1, frame.height)
+    box = 64 - 4
+    if w > 64 or h > 64:
+        k = min(64.0 / w, 64.0 / h)
+        frame = frame.resize((max(1, int(round(w * k))), max(1, int(round(h * k)))), Image.NEAREST)
+    elif min(box // w, box // h) > 1:
+        k = min(box // w, box // h)
+        frame = frame.resize((w * k, h * k), Image.NEAREST)
+    por = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    por.alpha_composite(frame, ((64 - frame.width) // 2, (64 - frame.height) // 2))
+    return por
+
+
+def _actor_card(sheet, por64):
+    big = sheet.resize((sheet.width * 2, sheet.height * 2), Image.NEAREST)
+    por = por64.resize((por64.width * 4, por64.height * 4), Image.NEAREST)
+    card = Image.new("RGBA", (big.width + por.width + 72, max(big.height, por.height + 48)), (0, 0, 0, 0))
+    card.alpha_composite(big, (24, 0))
+    card.alpha_composite(por, (big.width + 48, 24))
+    return card
+
+
+def _creature_card(sheet, por64):
+    fw = max(1, sheet.width // 4)
+    fh = max(1, sheet.height)
+    k = max(1, min(560 // fw, 500 // fh))
+    hero = sheet.crop((0, 0, fw, fh)).resize((fw * k, fh * k), Image.NEAREST)
+    k2 = max(1, min(576 // max(1, sheet.width), 240 // fh))
+    strip = sheet.resize((sheet.width * k2, sheet.height * k2), Image.NEAREST)
+    por = por64.resize((por64.width * 3, por64.height * 3), Image.NEAREST)
+    card = Image.new("RGBA", (640, 864), (0, 0, 0, 0))
+    card.alpha_composite(hero, ((640 - hero.width) // 2, 48 + (500 - hero.height) // 2))
+    card.alpha_composite(strip, ((640 - strip.width) // 2, 864 - strip.height - 24))
+    card.alpha_composite(por, (16, 16))
+    return card
+
+
+def _render_world_preview(pid: str, env: dict):
+    """Render one locked world through Godot Movie Maker -> concept/{eid}.png."""
+    cdir = _concept_dir(pid)
+    eid = str(env["id"])
+    seed = int(env.get("seed", 0) or 0) + int(env.get("rev", 0) or 0) * 101
+    script = stage_engine.build_preview_script(env, seed=seed)
+    script_path = os.path.join(cdir, f"{eid}_preview.json")
+    with open(script_path, "w", encoding="utf-8") as fh:
+        json.dump(script, fh, ensure_ascii=False, indent=1)
+    out_png = os.path.join(cdir, f"{eid}.png")
+    return godot_engine.render_preview_png(script_path, out_png, frames=3, timeout=90)
+
+
+def _render_concept_art(pid: str, concept: dict, only=None):
+    """Write clean CC0 concept previews into projects/{pid}/concept/.
+
+    Characters: CC0 8-way ``actor_<arch>.png`` (or ``creature_<kind>.png`` for
+    non-human subjects) composed with the 64x64 portrait. Worlds: a real
+    Godot 4.8 stage still rendered by Movie Maker (land biomes = edge-to-edge
+    extruded CC0 tile floor, ocean = anglerfish + orbiting bait fish, cosmos =
+    quasar jets + Earth-Moon-Sun orbits). ``only`` optionally limits rendering
+    to specific asset ids.
+    """
+    cdir = _concept_dir(pid)
+    only = set(str(x) for x in (only or [])) or None
+    envs = [e for e in concept.get("environments", []) if isinstance(e, dict)]
+    biomes = [str(e.get("biome") or "study").strip().lower() for e in envs]
+    for env in envs:
+        eid = str(env.get("id") or "")
+        if only is not None and eid not in only:
+            continue
         try:
-            _paint_concept_asset(pid, asset, kind, draft=draft)
-            return kind, asset, ""
+            if not eid:
+                raise RuntimeError("environment has no id")
+            biome = _resolve_biome(env.get("biome"), "study")
+            biome_key = {"ocean": "abyss"}.get(biome, biome)
+            tile_img = (_load_asset_image(f"tiles_{biome_key}.png")
+                        if biome_key in _CONCEPT_LAND_TILES else None)
+            world_kind = (_CONCEPT_WORLD_CREATURE.get(biome_key)
+                          or _CONCEPT_WORLD_CREATURE.get(biome, ""))
+            creature_img = (_creature_sheet_img(world_kind)
+                            if (tile_img is None and world_kind) else None)
+            raw = tile_img if tile_img is not None else creature_img
+            if raw is None:
+                raise RuntimeError(f"no CC0 tileset/creature asset for biome {biome!r}")
+            src_kind = "tiles" if tile_img is not None else "creature"
+            raw.save(os.path.join(cdir, f"{eid}_{src_kind}.png"))
+            res = _render_world_preview(pid, env)
+            if not res.get("ok"):
+                raise RuntimeError(f"Godot world preview failed: {res.get('error')}")
+            rev = int(env.get("rev", 0) or 0)
+            env["image_src"] = f"/projects/{pid}/concept/{eid}.png?v={rev}-{time.time_ns()}"
+            env["preview_src"] = f"/projects/{pid}/concept/{eid}_{src_kind}.png"
+            env["art_provider"] = CONCEPT_ART_PROVIDER
+            env["art_kind"] = src_kind
+            env["preview_renderer"] = "godot-4.8"
+            env["art_error"] = ""
         except Exception as e:
-            traceback.print_exc()
-            return kind, asset, repr(e)
-
-    # Paint concept cards concurrently: independent files, and a 3-worker pool keeps
-    # a full bible to roughly one provider round-trip instead of one per card.
-    if pending:
-        with ThreadPoolExecutor(max_workers=min(3, len(pending))) as ex:
-            futures = [ex.submit(_paint_job, kind, asset) for kind, asset in pending]
-            for fut in as_completed(futures):
-                kind, asset, err = fut.result()
-                if err:
-                    errors.append(f"{asset.get('id')}: {err}")
-                elif asset.get("art_error"):
-                    errors.append(f"{asset['id']}: {asset['art_error']}")
-                done += 1
-                set_progress(pid, pct_base + int(pct_span * done / max(1, len(pending))),
-                             f"Painted concept art {done}/{len(pending)}...")
-    project["concept_art"] = concept
-    if errors:
-        concept["warning"] = " | ".join(errors)[:600]
-    save_project(project)
-    return project
-
-
-def load_niches() -> list[str]:
-    if os.path.exists(NICHES_FILE):
+            env["image_src"] = ""
+            env["preview_renderer"] = ""
+            env["art_error"] = str(e)[:240]
+    for ch in concept.get("characters", []):
+        cid = str(ch.get("id") or "")
+        if only is not None and cid not in only:
+            continue
         try:
-            with open(NICHES_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list) and data:
-                    return data
+            if not cid:
+                raise RuntimeError("character has no id")
+            creature = _char_creature_kind(ch, biomes)
+            if creature:
+                sheet = _creature_sheet_img(creature)
+                if sheet is None:
+                    raise RuntimeError(f"creature sheet {creature!r} missing")
+                fw, fh = max(1, sheet.width // 4), max(1, sheet.height)
+                por64 = _portrait64(sheet.crop((0, 0, fw, fh)))
+                card = _creature_card(sheet, por64)
+                art_kind = "creature"
+            else:
+                arch = _norm_arch(ch.get("archetype"))
+                sheet = _actor_sheet_img(ch, arch)
+                dirs = max(1, len(asset_pack.DIRS))
+                fw = max(1, sheet.width // 4)
+                fh = max(1, sheet.height // dirs)
+                row = min(4, max(0, sheet.height // fh - 1))
+                por64 = _portrait64(sheet.crop((0, row * fh, fw, (row + 1) * fh)))
+                card = _actor_card(sheet, por64)
+                art_kind = "actor"
+            card.save(os.path.join(cdir, f"{cid}.png"))
+            por64.save(os.path.join(cdir, f"{cid}_portrait.png"))
+            sheet.save(os.path.join(cdir, f"{cid}_sheet.png"))
+            rev = int(ch.get("rev", 0) or 0)
+            ch["image_src"] = f"/projects/{pid}/concept/{cid}.png?v={rev}-{time.time_ns()}"
+            ch["portrait_src"] = f"/projects/{pid}/concept/{cid}_portrait.png"
+            ch["sheet_src"] = f"/projects/{pid}/concept/{cid}_sheet.png"
+            ch["art_provider"] = CONCEPT_ART_PROVIDER
+            ch["art_kind"] = art_kind
+            ch["creature_kind"] = creature if art_kind == "creature" else ""
+            ch["art_error"] = ""
+        except Exception as e:
+            ch["image_src"] = ""
+            ch["art_error"] = str(e)[:240]
+
+
+SYSTEM_CONCEPT = (
+    "You are the art director for the Bubblegum-16 pixel-art Godot 4.8 stage. "
+    "Lock a tiny cast (1-3 characters) and 1-2 environments as concept art. "
+    "Return ONLY JSON: {\"characters\":[{\"id\":\"char_1\",\"name\":\"...\","
+    "\"archetype\":\"detective|shadow_figure|scientist|soldier|king|civilian\","
+    "\"primary\":\"#hex\",\"secondary\":\"#hex\",\"accent\":\"#hex\","
+    "\"prop\":\"lamp|letter|apple|bomb|book|chest|sword|skull|coin|flask\","
+    "\"mood\":\"talking|shocked|smug|deadpan\",\"visual_dna\":\"one visual sentence\"}],"
+    "\"environments\":[{\"id\":\"env_1\",\"name\":\"...\","
+    "\"biome\":\"alley|cosmos|abyss|castle|micro|forest|dock|study\","
+    "\"visual_dna\":\"one staging sentence\"}]}. "
+    "All colours must come from the strict 16-colour Bubblegum palette: "
+    + " ".join(pe.PALETTE) + ". "
+    "The stage animates the narrator sentence literally with CC0 8-way actor sheets, "
+    "creature sheets and tile floors: never request on-screen text, labels or captions."
+)
+
+
+def _concept_user_prompt(topic: str, niche: str, facts: str, insp: str) -> str:
+    return (
+        f"TOPIC: {topic}\nNICHE: {niche}\n\n"
+        f"RESEARCH FACTS:\n{facts}\n\nVISUAL INSPIRATION:\n{insp}\n\n"
+        "Design the concept lock for this Short. Keep the cast readable at 270x480 base resolution. "
+        "Give each character a distinct palette triple and describe each world in one staging sentence."
+    )
+
+
+def generate_cast(p: dict, force: bool = False) -> dict:
+    """Lock the cast + worlds and paint their CC0 concept previews.
+
+    Human cast members get the real 8-way ``actor_<arch>.png`` sheet plus a
+    clean 64x64 portrait; non-human subjects get ``creature_<kind>.png``;
+    worlds get ``tiles_<biome>.png`` (or the hero creature sheet for ocean,
+    cosmos and micro biomes). Everything lands in ``projects/{pid}/concept``.
+    """
+    topic = (p.get("topic") or p.get("title") or "").strip()
+    niche = (p.get("niche") or DEFAULT_NICHES[0]).strip()
+    old = p.get("concept_art") if isinstance(p.get("concept_art"), dict) else {}
+    old_c = {c.get("id"): c for c in old.get("characters", []) if isinstance(c, dict)}
+    old_e = {e.get("id"): e for e in old.get("environments", []) if isinstance(e, dict)}
+    raw = None
+    warning = str(old.get("warning") or "") if old_c else ""
+    if force or not old_c:
+        facts = research_facts.fetch_real_facts(topic, niche)
+        insp = research_facts.fetch_visual_inspiration(topic, niche)
+        if _api_key():
+            raw = _chat_json(SYSTEM_CONCEPT, _concept_user_prompt(topic, niche, facts, insp), max_tokens=2200)
+            if raw is None:
+                warning = "DeepSeek concept pass returned nothing usable; used the deterministic cast."
+        else:
+            warning = "DEEPSEEK_API_KEY missing; used the deterministic Bubblegum-16 cast."
+    if force or not old_c:
+        concept = _normalize_concept(raw, topic, niche)
+        if force:
+            for ch in concept["characters"]:
+                prev = old_c.get(ch["id"])
+                ch["rev"] = int(prev.get("rev", 0)) + 1 if prev else 0
+                if prev:
+                    ch["seed"] = int(ch.get("seed", 0)) + 101
+                    if raw is None:
+                        ch["name"] = prev.get("name", ch["name"])
+            for env in concept["environments"]:
+                prev = old_e.get(env["id"])
+                env["rev"] = int(prev.get("rev", 0)) + 1 if prev else 0
+                if prev:
+                    env["seed"] = int(env.get("seed", 0)) + 101
+        concept["warning"] = warning
+        _render_concept_art(p["id"], concept)
+        return concept
+    # Keep the locked concept; repair artwork that is missing, stale or not CC0.
+    dirty = False
+    prefix = f"/projects/{p['id']}/concept/"
+    env_ids = {str(e.get("id")) for e in old.get("environments", []) if isinstance(e, dict)}
+    for asset in list(old.get("characters", [])) + list(old.get("environments", [])):
+        src = str(asset.get("image_src") or "").split("?")[0]
+        if not src.startswith(prefix) or not os.path.exists(os.path.join(BASE_DIR, src.lstrip("/"))):
+            dirty = True
+        if str(asset.get("art_provider") or "") != CONCEPT_ART_PROVIDER:
+            dirty = True
+        if (str(asset.get("id")) in env_ids
+                and str(asset.get("preview_renderer") or "") != "godot-4.8"):
+            dirty = True
+    if dirty:
+        _render_concept_art(p["id"], old)
+    old["warning"] = warning
+    return old
+
+
+# Backwards-compatible alias for older callers/tests.
+_generate_concept = generate_cast
+
+
+def _find_char(p: dict, char_id: str | None) -> dict:
+    chars = (p.get("concept_art") or {}).get("characters") or []
+    if not chars:
+        chars = _heuristic_concept(p.get("topic", ""), p.get("niche", ""))["characters"]
+    if char_id:
+        for c in chars:
+            if c.get("id") == char_id:
+                return c
+    return chars[0]
+
+
+def _find_env(p: dict, env_id: str | None) -> dict:
+    envs = (p.get("concept_art") or {}).get("environments") or []
+    if not envs:
+        envs = _heuristic_concept(p.get("topic", ""), p.get("niche", ""))["environments"]
+    if env_id:
+        for e in envs:
+            if e.get("id") == env_id:
+                return e
+    return envs[0]
+
+
+SYSTEM_SCRIPT = (
+    "You write tight, spoken YouTube Shorts narration in the Anti-Clanker Human Wash style. "
+    "Ground every claim in the supplied facts, start in media res, mix short punches with longer "
+    "sentences, use contractions, and keep 90-140 words. No banned words, no contrast reframes, "
+    "no mechanical tricolons, no em-dash overuse. Return ONLY JSON: "
+    "{\"title\":\"short punchy title under 60 chars\",\"script\":\"the narration\"}."
+)
+
+
+def _tidy_contractions(text: str) -> str:
+    pairs = (
+        (r"\bDo not\b", "Don't"), (r"\bdo not\b", "don't"),
+        (r"\bDid not\b", "Didn't"), (r"\bdid not\b", "didn't"),
+        (r"\bCannot\b", "Can't"), (r"\bcannot\b", "can't"), (r"\bcan not\b", "can't"),
+        (r"\bWas not\b", "Wasn't"), (r"\bwas not\b", "wasn't"),
+        (r"\bWere not\b", "Weren't"), (r"\bwere not\b", "weren't"),
+        (r"\bWould not\b", "Wouldn't"), (r"\bwould not\b", "wouldn't"),
+        (r"\bCould not\b", "Couldn't"), (r"\bcould not\b", "couldn't"),
+        (r"\bShould not\b", "Shouldn't"), (r"\bshould not\b", "shouldn't"),
+        (r"\bHave not\b", "Haven't"), (r"\bhave not\b", "haven't"),
+        (r"\bHas not\b", "Hasn't"), (r"\bhas not\b", "hasn't"),
+    )
+    out = str(text or "")
+    for pat, rep in pairs:
+        out = re.sub(pat, rep, out)
+    return out
+
+
+_SCRIPT_HOOKS = {
+    "alley": ("Whitechapel, 1888. Gas lamps, wet stones, and a killer nobody ever caught.",
+              "That name outlived every suspect. The alley kept the rest."),
+    "cosmos": ("In 1963, astronomers aimed a radio telescope at a faint blue star and got a shock.",
+               "The universe kept its brightest engine hidden in plain sight. It still burns."),
+    "abyss": ("Two miles down, sunlight is a rumor. The black water runs on living light.",
+              "Down there, the bait is alive. And it's attached to a jaw."),
+    "castle": ("The gate slams at dusk. Every stone in this hall was built to say one thing.",
+               "Kings changed. The walls stayed. The lesson survived them all."),
+    "micro": ("On a glass slide, a single drop of pond water becomes a whole city.",
+              "The small world was here first. It will be here last."),
+    "forest": ("Step off the trail and the green closes behind you.",
+               "Nothing in a forest wastes a single ray of light."),
+    "dock": ("Fog on the harbor. Cranes hang still over the water.",
+             "Every crate on this dock has a story it won't tell."),
+    "study": ("A desk, one lamp, and a stack of papers nobody else wanted to read.",
+              "Quiet rooms hide the loudest ideas."),
+}
+
+
+def _offline_script(topic: str, niche: str) -> tuple[str, str]:
+    facts = [ln[2:].strip() for ln in research_facts.fetch_real_facts(topic, niche).splitlines()
+             if ln.startswith("- ")]
+    biome = research_facts.detect_biome(topic, niche)
+    hook, punch = _SCRIPT_HOOKS.get(biome, _SCRIPT_HOOKS["study"])
+    body = " ".join(_tidy_contractions(f) for f in facts[:4])
+    script = human_wash.break_mechanical_tricolons(f"{hook} {body} {punch}".replace("  ", " ").strip())
+    words = script.split()
+    title = (topic.strip() or "Untitled Short")
+    if len(title) > 60:
+        title = title[:57].rstrip() + "..."
+    return title, " ".join(words)
+
+
+def _generate_script_text(topic: str, niche: str) -> dict:
+    facts = research_facts.fetch_real_facts(topic, niche)
+    insp = research_facts.fetch_visual_inspiration(topic, niche)
+    title, script = _offline_script(topic, niche)
+    source = "deterministic"
+    caught: list[str] = []
+    remaining: list[str] = []
+    client = _deepseek_client()
+    if client is not None:
+        try:
+            res = client.chat.completions.create(
+                model="deepseek-chat", temperature=0.85, max_tokens=900,
+                response_format={"type": "json_object"},
+                messages=[
+                    {"role": "system", "content": SYSTEM_SCRIPT},
+                    {"role": "user", "content": (
+                        f"TOPIC: {topic}\nNICHE: {niche}\n\nFACTS:\n{facts}\n\n"
+                        f"VISUAL NOTES:\n{insp}\n\nWrite the Short narration now.")},
+                ],
+            )
+            data = json.loads(res.choices[0].message.content or "{}")
+            cand = str(data.get("script") or "").strip()
+            if len(cand.split()) >= 45:
+                washed = human_wash.apply_human_wash(
+                    client, cand, target_words=110,
+                    note=f"{topic} :: Bubblegum-16 isometric pixel-art Shorts")
+                script = washed.get("script") or cand
+                caught = washed.get("caught") or []
+                remaining = washed.get("remaining") or []
+                title = str(data.get("title") or title).strip()[:60] or title
+                source = "deepseek"
         except Exception:
             pass
-    with open(NICHES_FILE, "w", encoding="utf-8") as f:
-        json.dump(DEFAULT_NICHES, f, indent=2)
-    return DEFAULT_NICHES
+    script = human_wash.break_mechanical_tricolons(_tidy_contractions(script)).strip()
+    if not script:
+        title, script = _offline_script(topic, niche)
+    return {
+        "title": title, "script": script, "source": source,
+        "caught": caught, "remaining": remaining,
+        "word_count": len(script.split()),
+        "est_seconds": max(1, round(len(script.split()) / 2.6)),
+    }
 
 
-def project_path(pid: str) -> str:
-    return os.path.join("projects", pid, "project.json")
+def _get_client_or_none():
+    return _deepseek_client()
 
 
-def load_project(pid: str) -> dict:
-    p = project_path(pid)
-    if not os.path.exists(p):
-        raise HTTPException(status_code=404, detail=f"Project {pid} not found")
-    with open(p, "r", encoding="utf-8") as f:
-        project = json.load(f)
-    # Pixel art is the only visual mode: legacy projects are forced back onto it.
-    project["visual_mode"] = "pixel"
-    return project
+def _norm_tok(t) -> str:
+    return re.sub(r"[^a-z0-9']", "", str(t or "").lower())
 
 
-def save_project(project: dict):
-    pid = project["id"]
-    os.makedirs(os.path.join("projects", pid, "media"), exist_ok=True)
-    project["visual_mode"] = "pixel"
-    project["updated_at"] = datetime.now().isoformat(timespec="seconds")
-    with open(project_path(pid), "w", encoding="utf-8") as f:
-        json.dump(project, f, indent=2)
+def _target_beat_count(script: str) -> int:
+    n_words = len(str(script or "").split())
+    if n_words <= 14:
+        return 1
+    if n_words <= 30:
+        return int(_clamp(round(n_words / 10.0), 2, 3))
+    if n_words < 55:
+        return int(_clamp(round(n_words / 10.0), 3, 6))
+    return int(_clamp(round(n_words / 10.0), 8, 12))
+
+
+def _tokenize_script(script: str) -> list[str]:
+    return [t for t in re.split(r"\s+", str(script or "").strip()) if t]
+
+
+def _spoken_norm(words) -> list[str]:
+    return [_norm_tok(w[2] if len(w) > 2 else "") for w in words]
+
+
+def _align_tokens_to_spoken(tokens: list[str], words) -> list[int | None]:
+    sn = _spoken_norm(words)
+    out: list[int | None] = []
+    cur = 0
+    for tok in tokens:
+        nt = _norm_tok(tok)
+        if not nt:
+            out.append(None)
+            continue
+        found = None
+        for j in range(cur, min(len(sn), cur + 8)):
+            if sn[j] == nt:
+                found = j
+                break
+        if found is None:
+            for j in range(cur, len(sn)):
+                if sn[j] == nt:
+                    found = j
+                    break
+        if found is None:
+            out.append(None)
+        else:
+            out.append(found)
+            cur = found + 1
+    return out
+
+
+def _estimate_words_duration(n_words: int, duration: float | None = None) -> float:
+    est = max(1.2, n_words / 2.6 + 0.35)
+    if duration and duration > 0.4:
+        return float(duration)
+    return est
+
+
+def _split_script_into_lines(script: str, n: int) -> list[str]:
+    tokens = _tokenize_script(script)
+    if not tokens:
+        return [""]
+    n = max(1, min(int(n), len(tokens)))
+    lines = []
+    for i in range(n):
+        a = int(round(i * len(tokens) / n))
+        b = int(round((i + 1) * len(tokens) / n))
+        lines.append(" ".join(tokens[a:b]).strip() or "...")
+    return lines
+
+
+def _chunk_bounds(n_tokens: int, n_beats: int) -> list[tuple[int, int]]:
+    out = []
+    for i in range(n_beats):
+        a = int(round(i * n_tokens / n_beats))
+        b = int(round((i + 1) * n_tokens / n_beats))
+        if b <= a:
+            b = min(n_tokens, a + 1)
+        out.append((a, b))
+    return out
+
+
+def _timed_lines(script: str, n: int, words, duration: float):
+    tokens = _tokenize_script(script)
+    if not tokens:
+        return []
+    n = max(1, min(int(n), len(tokens)))
+    bounds = _chunk_bounds(len(tokens), n)
+    aligned = _align_tokens_to_spoken(tokens, words) if words else [None] * len(tokens)
+    total = _estimate_words_duration(len(tokens), duration)
+    items = []
+    prev_end = 0.0
+    last_spoken = -1
+    for i, (a, b) in enumerate(bounds):
+        line = " ".join(tokens[a:b]).strip()
+        spoken_idx = [aligned[k] for k in range(a, b) if aligned[k] is not None]
+        spoken_idx = [j for j in spoken_idx if j > last_spoken]
+        if spoken_idx and words:
+            first_j, last_j = spoken_idx[0], spoken_idx[-1]
+            end_t = float(words[last_j][1])
+            if end_t <= prev_end:
+                end_t = prev_end + 0.5
+            last_spoken = last_j
+        else:
+            end_t = total * (b / max(1, len(tokens)))
+        if i == n - 1 and (not words or not spoken_idx):
+            end_t = max(end_t, prev_end + 0.5, total)
+        if end_t <= prev_end + 0.35:
+            end_t = prev_end + 0.5
+        start_t = prev_end
+        items.append({"line": line, "start": round(start_t, 3), "end": round(end_t, 3),
+                      "duration": round(end_t - start_t, 3)})
+        prev_end = end_t
+    if items and words:
+        items[-1]["end"] = round(max(prev_end, total), 3)
+        items[-1]["duration"] = round(items[-1]["end"] - items[-1]["start"], 3)
+    return items
+
+
+_TILE_PATH = [(1, 3), (2, 3), (3, 2), (2, 2), (3, 1), (4, 2),
+              (2, 1), (1, 2), (3, 3), (4, 1), (1, 1), (2, 4)]
+_MOOD_CYCLE = ["talking", "deadpan", "shocked", "smug"]
+_EMOTE_BY_MOOD = {"talking": None, "shocked": "!", "smug": "...", "deadpan": "?"}
+
+
+def _deterministic_choreo(lines: list[dict], concept: dict, seed: int = 0) -> list[dict]:
+    chars = concept.get("characters") or []
+    envs = concept.get("environments") or []
+    if not chars:
+        chars = _heuristic_concept("", "")["characters"]
+    if not envs:
+        envs = _heuristic_concept("", "")["environments"]
+    n = max(1, len(lines))
+    anns = []
+    for i, _item in enumerate(lines):
+        ch = chars[i % len(chars)]
+        env_i = int((i * len(envs)) / n) if len(envs) > 1 else 0
+        env = envs[env_i % len(envs)]
+        tile = list(_TILE_PATH[(i + seed) % len(_TILE_PATH)])
+        mood = ch.get("mood") if i < len(chars) else _MOOD_CYCLE[(i + seed) % len(_MOOD_CYCLE)]
+        mood = _norm_mood(mood, _MOOD_CYCLE[(i + seed) % len(_MOOD_CYCLE)])
+        action = "walk" if i % 3 == 1 else "idle"
+        anns.append({
+            "character_id": ch.get("id"),
+            "environment_id": env.get("id"),
+            "action": action,
+            "facing": "right" if i % 2 == 0 else "left",
+            "tile": tile,
+            "mood": mood,
+            "prop": ch.get("prop"),
+            "emote": _EMOTE_BY_MOOD.get(mood),
+        })
+    return anns
+
+
+SYSTEM_CHOREO = (
+    "You are the Pass-2 beat choreographer for a 2:1 isometric Bubblegum-16 pixel-art Short. "
+    "You get locked cast/environment ids and the exact narration lines already timed to the voice. "
+    "Return ONLY JSON: {\"beats\":[{\"index\":0,\"character_id\":\"...\",\"environment_id\":\"...\","
+    "\"action\":\"idle|walk\",\"facing\":\"left|right\",\"tile\":[u,v],"
+    "\"mood\":\"talking|shocked|smug|deadpan\",\"prop\":\"...\",\"emote\":\"?\"}]}. "
+    "tile is a 5x5 isometric grid coordinate 0-4. Use walk for movement/approach beats and idle for "
+    "reveals and punches. Never invent ids outside the supplied cast/world lists."
+)
+
+
+def _choreo_user_prompt(project: dict, concept: dict, lines: list[dict]) -> str:
+    compact = []
+    for i, item in enumerate(lines):
+        compact.append({"index": i, "start": item["start"], "end": item["end"],
+                        "line": item["line"]})
+    cast = [{"id": c.get("id"), "name": c.get("name"), "archetype": c.get("archetype"),
+             "prop": c.get("prop"), "mood": c.get("mood")}
+            for c in concept.get("characters", [])]
+    envs = [{"id": e.get("id"), "name": e.get("name"), "biome": e.get("biome")}
+            for e in concept.get("environments", [])]
+    return (f"TOPIC: {project.get('topic') or project.get('title')}\n"
+            f"CAST: {json.dumps(cast)}\nWORLDS: {json.dumps(envs)}\n"
+            f"TIMED LINES: {json.dumps(compact)}\n"
+            "Choreograph every line. Alternate facing and characters; keep each beat readable.")
+
+
+def _normalize_ann(idx: int, ann: dict, concept: dict, lines: list[dict]) -> dict:
+    deterministic = _deterministic_choreo(lines or [{"line": ""}], concept, seed=0)
+    fallback = deterministic[idx % len(deterministic)] if deterministic else {}
+    chars = concept.get("characters") or []
+    envs = concept.get("environments") or []
+    char_ids = [c.get("id") for c in chars]
+    env_ids = [e.get("id") for e in envs]
+    ann = ann if isinstance(ann, dict) else {}
+    cid = str(ann.get("character_id") or ann.get("character") or fallback.get("character_id") or "")
+    if cid not in char_ids:
+        cid = fallback.get("character_id") or (char_ids[0] if char_ids else "")
+    eid = str(ann.get("environment_id") or ann.get("environment") or fallback.get("environment_id") or "")
+    if eid not in env_ids:
+        eid = fallback.get("environment_id") or (env_ids[0] if env_ids else "")
+    ch = _find_char({"concept_art": concept}, cid)
+    prop = str(ann.get("prop") or fallback.get("prop") or ch.get("prop") or "").strip().lower()
+    prop = pe._PROP_ALIASES.get(prop, prop if prop in pe.PROPS else None)
+    mood = _norm_mood(ann.get("mood") or fallback.get("mood") or ch.get("mood") or "talking")
+    emote = ann.get("emote") if ann.get("emote") in pe.EMOTES else _EMOTE_BY_MOOD.get(mood)
+    return {
+        "character_id": cid,
+        "environment_id": eid,
+        "action": _norm_action(ann.get("action") or fallback.get("action")),
+        "facing": _norm_facing(ann.get("facing"), idx),
+        "tile": _norm_tile(ann.get("tile") or ann.get("grid") or fallback.get("tile"), idx),
+        "mood": mood,
+        "prop": prop,
+        "emote": emote,
+    }
+
+
+def _build_beats(p: dict, words=None, duration: float | None = None) -> list[dict]:
+    concept = p.get("concept_art") if isinstance(p.get("concept_art"), dict) else {}
+    if not concept.get("characters") or not concept.get("environments"):
+        concept = _heuristic_concept(p.get("topic", ""), p.get("niche", ""))
+        p["concept_art"] = concept
+    script = str(p.get("script") or "").strip()
+    if not script:
+        return []
+    n = _target_beat_count(script)
+    items = _timed_lines(script, n, words or [], duration)
+    if not items:
+        return []
+    raw_beats: list = []
+    if _api_key():
+        data = _chat_json(SYSTEM_CHOREO, _choreo_user_prompt(p, concept, items), max_tokens=2200)
+        if isinstance(data, dict) and isinstance(data.get("beats"), list):
+            raw_beats = data["beats"]
+    by_idx: dict[int, dict] = {}
+    for pos, rb in enumerate(raw_beats):
+        if not isinstance(rb, dict):
+            continue
+        try:
+            key = int(rb.get("index", pos))
+        except Exception:
+            key = pos
+        by_idx[key] = rb
+    fallback = _deterministic_choreo(items, concept, seed=0)
+    beats = []
+    choreo = []
+    for i, item in enumerate(items):
+        raw_ann = by_idx.get(i)
+        ann = _normalize_ann(i, raw_ann if isinstance(raw_ann, dict) else fallback[i], concept, items)
+        choreo.append({"index": i, **ann})
+        ch = _find_char(p, ann["character_id"])
+        env = _find_env(p, ann["environment_id"])
+        beats.append({
+            "id": f"beat_{i + 1:02d}",
+            "idx": i,
+            "start": round(item["start"], 3),
+            "end": round(item["end"], 3),
+            "duration": round(max(0.5, item["duration"]), 3),
+            "narration_line": item["line"],
+            "speaker": ch.get("name") or "FIGURA",
+            "character_id": ch.get("id"),
+            "environment_id": env.get("id"),
+            "biome": env.get("biome", "study"),
+            "blueprint": [dict(b) for b in env.get("blueprint", [])],
+            "tile": ann["tile"],
+            "facing": ann["facing"],
+            "action": ann["action"],
+            "mood": ann["mood"],
+            "prop": ann["prop"],
+            "emote": ann["emote"],
+            "accent": _snap(ch.get("accent") or "#ff2674"),
+            "show_dialogue": True,
+        })
+    p["choreography"] = choreo
+    return beats
+
+
+def _write_silent_voice(script: str, out_dir: str, font_size: int, color: str,
+                        margin_v: int) -> dict:
+    import shutil
+    import subprocess
+    os.makedirs(out_dir, exist_ok=True)
+    voice_path = os.path.join(out_dir, "voice.mp3")
+    subs_path = os.path.join(out_dir, "subs.ass")
+    tokens = script.split()
+    duration = max(2.0, round(len(tokens) / 2.6, 2))
+    ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+    subprocess.run(
+        [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+         "-i", "anullsrc=r=44100:cl=stereo", "-t", f"{duration:.2f}",
+         "-q:a", "9", voice_path],
+        capture_output=True, text=True, timeout=60, check=True,
+    )
+    step = duration / max(1, len(tokens))
+    words = [(i * step, (i + 1) * step, w.upper()) for i, w in enumerate(tokens)]
+    tts_engine.build_ass_from_words(words, subs_path, font_size=font_size,
+                                    color_hex=color, margin_v=margin_v)
+    return {"voice_path": voice_path, "subs_path": subs_path, "duration": duration,
+            "words": words, "engine": "silent-fallback"}
+
+
+def _synthesize_voice(pid: str, script: str, voice: str, font_size: int,
+                      color: str, margin_v: int) -> dict:
+    out_dir = os.path.join(_project_dir(pid), "audio")
+    os.makedirs(out_dir, exist_ok=True)
+    errors = []
+    res = None
+    try:
+        res = tts_engine.synthesize_to_disk(script, voice, out_dir, font_size=font_size,
+                                            color_hex=color, margin_v=margin_v, timeout=150.0)
+    except Exception as e:
+        errors.append(f"edge-tts: {e}")
+    if not res or not os.path.exists(res.get("voice_path", "")):
+        try:
+            res = tts_engine.synthesize_fallback(script, out_dir, font_size=font_size,
+                                                 color_hex=color, margin_v=margin_v)
+        except Exception as e:
+            errors.append(f"gtts: {e}")
+    if not res or not os.path.exists(res.get("voice_path", "")):
+        res = _write_silent_voice(script, out_dir, font_size, color, margin_v)
+        res.setdefault("engine", "silent")
+    res.setdefault("engine", "gtts" if res.get("engine") == "gtts" else "edge-tts")
+    res["errors"] = errors
+    return res
+
+
+def _json_words(words) -> list:
+    out = []
+    for w in words or []:
+        try:
+            out.append([round(float(w[0]), 3), round(float(w[1]), 3), str(w[2])])
+        except Exception:
+            continue
+    return out
+
+
+def _normalize_words(raw) -> list[tuple[float, float, str]]:
+    out = []
+    for w in raw or []:
+        try:
+            if isinstance(w, dict):
+                out.append((float(w.get("start", 0)), float(w.get("end", 0)),
+                            str(w.get("text", "")).upper()))
+            elif isinstance(w, (list, tuple)) and len(w) >= 3:
+                out.append((float(w[0]), float(w[1]), str(w[2]).upper()))
+        except Exception:
+            continue
+    return out
+
+
+def _refresh_subs(p: dict):
+    words = _normalize_words((p.get("artifacts") or {}).get("words"))
+    t1 = p["tracks"]["t1_captions"]
+    subs_rel = f"/projects/{p['id']}/audio/subs.ass"
+    subs_fs = os.path.join(_project_dir(p["id"]), "audio", "subs.ass")
+    if words:
+        os.makedirs(os.path.dirname(subs_fs), exist_ok=True)
+        tts_engine.build_ass_from_words(
+            words, subs_fs,
+            font_size=int(_clamp(int(t1.get("font_size", 78) or 78), 24, 180)),
+            color_hex=str(t1.get("color") or "#ffd100"),
+            margin_v=int(_clamp(int(t1.get("margin_v", 340) or 340), 0, 1600)),
+        )
+    t1["src"] = subs_rel
+
+
+def _write_stage_script(p: dict):
+    """Compile the sentence-synced Godot stage script for this project."""
+    try:
+        out = os.path.join(_project_dir(p["id"]), "stage_script.json")
+        stage_engine.write_stage_script(p, out, also_godot=True, base_dir=BASE_DIR)
+    except Exception:
+        pass
+
+
+def _compile_project(p: dict, fast: bool = False, pct_from: int = 72) -> dict:
+    pid = p["id"]
+    # Never burn the yellow .ass captions: the Godot PMD dialogue box renders lines.
+    p["tracks"]["t1_captions"]["enabled"] = False
+    try:
+        media_engine.ensure_music_bed(BASE_DIR)
+    except Exception:
+        pass
+    _write_stage_script(p)
+    a2 = p["tracks"].get("a2_music") or {}
+    if not a2.get("src"):
+        a2["src"] = media_engine.MUSIC_BED_WEB
+        p["tracks"]["a2_music"] = a2
+    _refresh_subs(p)
+    out_path = os.path.join(_project_dir(pid), "final.mp4")
+    if not godot_engine.status().get("connected"):
+        # Godot 4.8 is the sole renderer: there is no Python pixel-art fallback.
+        raise HTTPException(status_code=503,
+                            detail="Godot 4.8 is required for rendering (install Godot 4.8 or set GODOT_BIN).")
+    _set_progress(pid, min(92, max(pct_from, 55)), "Rendering Godot 4.8 stage (Movie Maker)...")
+    script_path = os.path.join(_project_dir(pid), "stage_script.json")
+    avi_path = os.path.join(_project_dir(pid), "godot_stage.avi")
+    movie = godot_engine.render_movie(script_path, avi_path, base_dir=BASE_DIR, timeout=240)
+    if not movie.get("ok"):
+        raise HTTPException(status_code=500, detail=f"Godot render failed: {movie.get('error')}")
+    _set_progress(pid, 96, "Transcoding Godot movie to 1080x1920 mp4...")
+    voice_path = os.path.join(_project_dir(pid), "audio", "voice.mp3")
+    music_rel = str(a2.get("src") or "")
+    if music_rel:
+        music_path = os.path.join(BASE_DIR, music_rel.split("?")[0].lstrip("/"))
+    else:
+        music_path = media_engine.ensure_music_bed(BASE_DIR)
+    comp = media_engine.compile_godot_timeline(
+        avi_path, voice_path, music_path, out_path,
+        project=p, base_dir=BASE_DIR, fast=fast,
+    )
+    if not comp.get("ok"):
+        raise HTTPException(status_code=500, detail=f"FFmpeg transcode failed: {comp.get('error')}")
+    try:
+        os.remove(avi_path)
+    except OSError:
+        pass
+    p.setdefault("artifacts", {})["godot"] = {
+        "version": movie.get("version", ""),
+        "movie_duration": movie.get("duration", 0),
+        "frames": movie.get("frames", 0),
+        "render_elapsed": movie.get("elapsed", 0),
+        "stage_script": f"/projects/{pid}/stage_script.json",
+    }
+    p["final_video"] = f"/projects/{pid}/final.mp4"
+    p["final_rev"] = int(p.get("final_rev") or 0) + 1
+    p["status"] = "rendered"
+    return p
+
+
+def _rechoreo_beats(p: dict, seed: int = 0) -> list[dict]:
+    beats = p.get("beats") or []
+    if not beats:
+        return []
+    concept = p.get("concept_art") or _heuristic_concept(p.get("topic", ""), p.get("niche", ""))
+    lines = [{"line": b.get("narration_line", "")} for b in beats]
+    anns = _deterministic_choreo(lines, concept, seed=seed)
+    choreo = []
+    for beat, ann in zip(beats, anns):
+        ch = _find_char(p, ann.get("character_id"))
+        env = _find_env(p, ann.get("environment_id"))
+        beat.update({
+            "character_id": ch.get("id"),
+            "environment_id": env.get("id"),
+            "biome": env.get("biome", "study"),
+            "blueprint": [dict(b) for b in env.get("blueprint", [])],
+            "speaker": ch.get("name") or beat.get("speaker") or "FIGURA",
+            "accent": _snap(ch.get("accent") or "#ff2674"),
+            "tile": ann["tile"],
+            "facing": ann["facing"],
+            "action": ann["action"],
+            "mood": ann["mood"],
+            "prop": ann["prop"],
+            "emote": ann["emote"],
+        })
+        choreo.append({"index": int(beat.get("idx") or 0), **ann})
+    p["choreography"] = choreo
+    return beats
+
+
+def _prepare_media(pid: str, p: dict | None = None, fast: bool = False) -> dict:
+    if p is None:
+        p = _load_project(pid)
+    script = str(p.get("script") or "").strip()
+    if not script:
+        raise HTTPException(status_code=400, detail="Script is empty; write or generate a script first.")
+    if not godot_engine.status().get("connected"):
+        raise HTTPException(status_code=503,
+                            detail="Godot 4.8 is required for rendering (install Godot 4.8 or set GODOT_BIN).")
+    p["script"] = script
+    _set_progress(pid, 3, "Synthesizing human voice...")
+    with _RENDER_LOCK:
+        try:
+            t1 = p["tracks"]["t1_captions"]
+            font_size = int(_clamp(int(t1.get("font_size", 78) or 78), 24, 180))
+            color = str(t1.get("color") or "#ffd100")
+            margin_v = int(_clamp(int(t1.get("margin_v", 340) or 340), 0, 1600))
+            voice = str(p.get("voice") or DEFAULT_VOICE)
+            res = _synthesize_voice(pid, script, voice, font_size, color, margin_v)
+            voice_path = res.get("voice_path") or ""
+            duration = float(res.get("duration") or 0.0)
+            if duration <= 0.4 and voice_path and os.path.exists(voice_path):
+                try:
+                    duration = float(tts_engine.get_audio_duration(voice_path))
+                except Exception:
+                    duration = 0.0
+            words = _normalize_words(res.get("words"))
+            if not duration:
+                duration = _estimate_words_duration(len(script.split()), None)
+            art = p.setdefault("artifacts", {})
+            art["words"] = _json_words(words)
+            art["duration"] = round(duration, 3)
+            art["tts_engine"] = res.get("engine") or "unknown"
+            art["tts_errors"] = res.get("errors") or []
+            p["last_voiced_script"] = script
+            p["tracks"]["a1_voice"]["src"] = f"/projects/{pid}/audio/voice.mp3"
+            p["tracks"]["t1_captions"]["src"] = f"/projects/{pid}/audio/subs.ass"
+            _refresh_subs(p)
+            _set_progress(pid, 12, "Locking cast and worlds (Pass 1)...")
+            p["concept_art"] = generate_cast(p, force=False)
+            _set_progress(pid, 20, "Choreographing beats (Pass 2)...")
+            beats = _build_beats(p, words, duration)
+            if not beats:
+                raise HTTPException(status_code=400, detail="Could not split the script into beats.")
+            p["beats"] = beats
+            p["status"] = "beats"
+            _save_project(p)
+            _write_stage_script(p)
+            # Godot 4.8 Movie Maker renders the whole sentence timeline in one pass.
+            p["tracks"]["v1"] = []
+            p["status"] = "media"
+            _save_project(p)
+            _set_progress(pid, 45, f"Godot 4.8 stage: {len(beats)} sentence beats",
+                          beats_total=len(beats), beats_done=0)
+            _compile_project(p, fast=fast, pct_from=55)
+            _set_progress(pid, 100, "Render complete", final_video=p.get("final_video", ""),
+                          final_rev=p.get("final_rev", 0))
+            _save_project(p)
+        except HTTPException:
+            _set_progress(pid, 100, "Failed", error="request error")
+            raise
+        except Exception as e:
+            _set_progress(pid, 100, "Failed", error=str(e)[:300])
+            raise HTTPException(status_code=500, detail=f"Render failed: {e}") from e
+    return p
+
+
+def _clear_stale_media(p: dict, clear_concept: bool = False):
+    p["beats"] = []
+    p["choreography"] = []
+    p["tracks"]["v1"] = []
+    p["final_video"] = ""
+    p["artifacts"] = {}
+    p["status"] = "draft"
+    if clear_concept:
+        p["concept_art"] = {"characters": [], "environments": [], "warning": ""}
+
+
+def _art_status() -> dict:
+    g = godot_engine.status()
+    return {
+        "engine": "godot-stage-bubblegum16",
+        "default_provider": "bubblegum16-iso",
+        "palette": "Bubblegum-16",
+        "projection": "2:1 isometric",
+        "fps": 30,
+        "external_art": True,
+        "deterministic": True,
+        "renderer": "Godot 4.8 Movie Maker -> FFmpeg",
+        "godot": g,
+        "godot_version": g.get("version", ""),
+        "godot_connected": bool(g.get("connected")),
+        "assets_count": asset_pack.asset_count(),
+    }
+
+
+def _set_env_value(name: str, value: str):
+    if not os.path.exists(ENV_PATH):
+        open(ENV_PATH, "w", encoding="utf-8").close()
+    set_key(ENV_PATH, name, value)
+    os.environ[name] = value
+
+
+def _trim_script_words(script: str, target_seconds) -> str:
+    try:
+        target = max(18, int(round(float(target_seconds) * 2.6)))
+    except Exception:
+        return script
+    words = str(script or "").split()
+    if len(words) <= target:
+        return str(script or "").strip()
+    text = " ".join(words[:target])
+    idx = max(text.rfind(". "), text.rfind("! "), text.rfind("? "))
+    if idx >= int(len(text) * 0.55):
+        return text[:idx + 1].strip()
+    return text.rstrip(" ,;:") .rstrip() + "."
 
 
 @app.get("/")
-def serve_home():
-    return FileResponse("static/index.html")
+def root():
+    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+
+
+@app.get("/api/health")
+def health():
+    g = godot_engine.status()
+    return {"ok": True, "engine": "godot-stage-bubblegum16", "palette": "Bubblegum-16",
+            "projection": "2:1 isometric", "fps": 30,
+            "godot": g.get("version", ""), "godot_connected": bool(g.get("connected")),
+            "assets_count": asset_pack.asset_count()}
 
 
 @app.get("/api/bootstrap")
-def api_bootstrap():
-    projects = []
-    if os.path.exists("projects"):
-        for entry in os.listdir("projects"):
-            pj = os.path.join("projects", entry, "project.json")
-            if os.path.isfile(pj):
-                try:
-                    with open(pj, "r", encoding="utf-8") as f:
-                        projects.append(json.load(f))
-                except Exception:
-                    pass
-    projects.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
-    music_files = [
-        f"/shared/{fn}"
-        for fn in sorted(os.listdir("shared"))
-        if fn.lower().endswith((".mp3", ".wav")) and not fn.startswith(("preview_", "auto_"))
-    ]
-    load_dotenv(override=True)
-    art_status = pixel_engine.art_provider_status()
+def bootstrap():
     return {
-        "projects": projects,
-        "niches": load_niches(),
-        "api_key_set": bool(os.getenv("DEEPSEEK_API_KEY", "").strip()),
-        "cf_configured": art_status["cf_configured"],
-        "colab_configured": art_status["colab_configured"],
-        "art_status": art_status,
-        "music_files": music_files,
+        "projects": _list_projects(),
+        "niches": _load_niches(),
         "voices": tts_engine.VOICES,
-        "palettes": list(pixel_engine.PALETTES.keys()),
+        "music_files": _music_files(),
+        "api_key_set": bool(_api_key()),
+        "art_status": _art_status(),
+        "default_voice": DEFAULT_VOICE,
+        "engine": "bubblegum16-iso",
     }
-
-
-class SettingsReq(BaseModel):
-    api_key: str | None = None
-    new_niche: str | None = None
-    colab_pixel_url: str | None = None
-    cf_account_id: str | None = None
-    cf_api_token: str | None = None
 
 
 @app.post("/api/settings")
-def api_settings(req: SettingsReq):
-    if not os.path.exists(".env"):
-        open(".env", "w").close()
-    if req.api_key is not None:
-        set_key(".env", "DEEPSEEK_API_KEY", req.api_key.strip())
-    if req.colab_pixel_url is not None:
-        set_key(".env", "COLAB_PIXEL_URL", req.colab_pixel_url.strip())
-    if req.cf_account_id is not None:
-        set_key(".env", "CF_ACCOUNT_ID", req.cf_account_id.strip())
-    if req.cf_api_token is not None:
-        set_key(".env", "CF_API_TOKEN", req.cf_api_token.strip())
-    load_dotenv(override=True)
-    if req.new_niche and req.new_niche.strip():
-        niches = load_niches()
-        n = req.new_niche.strip()
-        if n not in niches:
-            niches.insert(0, n)
-            with open(NICHES_FILE, "w", encoding="utf-8") as f:
-                json.dump(niches, f, indent=2)
-    art_status = pixel_engine.art_provider_status()
+def update_settings(body: dict = Body(default={})):
+    api_key = str(body.get("api_key") or "").strip()
+    if api_key:
+        _set_env_value("DEEPSEEK_API_KEY", api_key)
+    niches = _load_niches()
+    new_niche = str(body.get("new_niche") or body.get("add_niche") or "").strip()
+    if new_niche and new_niche not in niches:
+        niches.append(new_niche[:60])
+        _save_niches(niches)
+    rem = str(body.get("remove_niche") or body.get("delete_niche") or "").strip()
+    if rem and rem in niches and len(niches) > 1:
+        niches = [n for n in niches if n != rem]
+        _save_niches(niches)
+    if isinstance(body.get("niches"), list) and body["niches"]:
+        clean = [str(n).strip()[:60] for n in body["niches"] if str(n).strip()]
+        if clean:
+            niches = clean
+            _save_niches(niches)
+    art = _art_status()
     return {
-        "ok": True,
-        "niches": load_niches(),
-        "api_key_set": bool(os.getenv("DEEPSEEK_API_KEY", "").strip()),
-        "cf_configured": art_status["cf_configured"],
-        "colab_configured": art_status["colab_configured"],
-        "art_status": art_status,
+        "api_key_set": bool(_api_key()),
+        "niches": niches,
+        "art_status": art,
     }
 
 
-class NewProjectReq(BaseModel):
-    niche: str = "Mystery & Suspense"
-    title: str = "Untitled Video"
+@app.delete("/api/niches/{name}")
+def delete_niche(name: str):
+    niches = _load_niches()
+    if name in niches and len(niches) > 1:
+        niches = [n for n in niches if n != name]
+        _save_niches(niches)
+    return {"niches": niches}
+
+
+@app.get("/api/projects")
+def list_projects():
+    return {"projects": _list_projects()}
 
 
 @app.post("/api/projects")
-def api_create_project(req: NewProjectReq):
-    pid = f"ep_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    music_files = [
-        f"/shared/{fn}" for fn in sorted(os.listdir("shared"))
-        if fn.lower().endswith((".mp3", ".wav"))
-        and not fn.startswith(("preview_", "auto_", "_", "."))
-    ]
-    if not music_files:
-        # No music uploaded yet: drop in a locally synthesized ambient bed so every render
-        # still gets an A2 music leg under the loudnorm'ed voiceover.
-        media_engine.ensure_music_bed()
-        music_files = [media_engine.MUSIC_BED_WEB]
-    project = {
-        "id": pid,
-        "title": req.title,
-        "niche": req.niche,
-        "topic": "",
-        "script": "",
-        "ai_draft": "",
-        "last_voiced_script": "",
-        "voice": tts_engine.VOICES[0]["id"],
-        "visual_mode": "pixel",
-        "status": "draft",
-        "rating": "Pending",
-        "style_bible": {
-            "seed": random.randint(10000, 99999),
-            "character_anchor": "",
-            "visual_anchor": "Dead Cells / Octopath Traveler pixel art, realistic human anatomy, "
-                             "expressive faces, chiaroscuro rim lighting, crisp hand-pixeled look, "
-                             "9:16 vertical",
-        },
-        "beats": [],
-        "concept_art": {},
-        "scenes": [],
-        "tracks": {
-            "v1": [],
-            "t1_captions": {"enabled": True, "font_size": 78, "color": "#FFFF00", "margin_v": 340, "src": ""},
-            "a1_voice": {"src": "", "volume": 1.0, "muted": False},
-            "a2_music": {"src": music_files[0] if music_files else "", "volume": 0.12, "muted": False},
-        },
-        "final_video": "",
-        "updated_at": datetime.now().isoformat(timespec="seconds"),
-    }
-    save_project(project)
-    return project
+def create_project(body: dict = Body(default={})):
+    import uuid
+    pid = "ep_" + uuid.uuid4().hex[:10]
+    niche = str(body.get("niche") or DEFAULT_NICHES[0]).strip()
+    title = str(body.get("title") or "Untitled Short").strip()[:80] or "Untitled Short"
+    p = _ensure_project_shape({
+        "id": pid, "title": title, "niche": niche, "topic": "",
+        "voice": body.get("voice") or DEFAULT_VOICE,
+        "visual_mode": "pixel", "engine": "bubblegum16-iso", "status": "draft",
+    })
+    p["concept_art"] = {"characters": [], "environments": [], "warning": ""}
+    _save_project(p)
+    _set_progress(pid, 0, "Created")
+    return _public_project(p)
 
 
 @app.get("/api/projects/{pid}")
-def api_get_project(pid: str):
-    return load_project(pid)
+def get_project(pid: str):
+    return _public_project(_load_project(pid))
 
 
-@app.get("/api/projects/{pid}/progress")
-def api_project_progress(pid: str):
-    with _PROGRESS_LOCK:
-        return PROGRESS.get(pid, {"pct": 0, "step": ""})
+@app.delete("/api/projects/{pid}")
+def delete_project(pid: str):
+    import shutil
+    pdir = _project_dir(pid)
+    if not os.path.isdir(pdir):
+        raise HTTPException(status_code=404, detail="Project not found")
+    shutil.rmtree(pdir, ignore_errors=True)
+    _PROGRESS.pop(pid, None)
+    return {"ok": True, "deleted": pid}
 
 
 @app.post("/api/projects/{pid}/save")
-def api_save_project(pid: str, payload: dict):
-    load_project(pid)
-    payload["id"] = pid
-    save_project(payload)
-    return payload
-
-
-class ResearchReq(BaseModel):
-    niche: str
-    seed: str = ""
-
-
-@app.post("/api/research")
-def api_research(req: ResearchReq):
-    client = get_client()
-    return {"ideas": research_facts.research_trends(req.niche, req.seed, client=client)}
-
-
-class TtsPreviewReq(BaseModel):
-    voice: str
-
-
-@app.post("/api/tts/preview")
-async def api_tts_preview(req: TtsPreviewReq):
-    safe_name = req.voice.replace("/", "_")
-    out_path = os.path.join("shared", f"preview_{safe_name}.mp3")
-    await asyncio.to_thread(tts_engine.preview_to_disk, req.voice, out_path)
-    return {"url": f"/shared/preview_{safe_name}.mp3"}
-
-
-class GenScriptReq(BaseModel):
-    topic: str
-    niche: str
+def save_project(pid: str, body: dict = Body(default={})):
+    p = _load_project(pid)
+    old_script = str(p.get("script") or "").strip()
+    for key in ("title", "niche", "topic", "script", "ai_draft", "voice",
+                "visual_mode", "engine", "style_bible"):
+        if key in body and body[key] is not None:
+            p[key] = body[key]
+    if isinstance(body.get("tracks"), dict):
+        p["tracks"] = body["tracks"]
+    if isinstance(body.get("beats"), list):
+        p["beats"] = body["beats"]
+    if isinstance(body.get("choreography"), list):
+        p["choreography"] = body["choreography"]
+    p = _ensure_project_shape(p)
+    ca = body.get("concept_art")
+    if isinstance(ca, dict) and (ca.get("characters") or ca.get("environments")):
+        ca["warning"] = ca.get("warning") or p["concept_art"].get("warning", "")
+        p["concept_art"] = ca
+        p = _ensure_project_shape(p)
+    new_script = str(p.get("script") or "").strip()
+    if new_script != old_script:
+        _clear_stale_media(p)
+        p["last_voiced_script"] = ""
+        p["script"] = new_script
+    _save_project(p)
+    return _public_project(p)
 
 
 @app.post("/api/projects/{pid}/generate_script")
-def api_generate_script(pid: str, req: GenScriptReq):
-    project = load_project(pid)
-    client = get_client()
-    facts = research_facts.fetch_real_facts(req.topic, req.niche)
-
-    # Script generation is text-only: the 2-pass director (plan_concept_art -> build_media)
-    # turns it into a locked cast + world and then into narration-synced pixel beats.
-    prompt = f"""Topic: {req.topic}
-Niche: {req.niche}
-
-VERIFIED REAL-WORLD FACTS (You MUST ground claims in these facts; zero sci-fi or made-up lore unless fiction was requested):
-{facts}
-
-{human_wash.HUMAN_SCRIPT_RULES}
-
-Write a captivating 120-145 word spoken Shorts story (~45-55 seconds), told as 8-12
-one-sentence narration beats. Keep every sentence filmable as a single dark, cinematic
-Dead Cells-style pixel-art frame (realistic human anatomy, chiaroscuro rim light):
-concrete places, visible actions, real objects.
-
-Return ONLY valid JSON:
-{{
-  "title": "punchy title <60 chars",
-  "script": "full continuous spoken script (120-145 words)",
-  "style_bible": {{
-    "seed": {project['style_bible'].get('seed', 42424)},
-    "character_anchor": "consistent recurring subject/era visual description",
-    "visual_anchor": "Dead Cells-style cinematic pixel art, realistic human anatomy, "
-                     "chiaroscuro rim lighting, crisp hand-pixeled look, 9:16 vertical"
-  }},
-  "scenes": [
-    {{"narration_line": "exact sentence(s) from script", "visual_prompt": "concrete visual scene matching this line", "is_hero": true}}
-  ]
-}}"""
-
-    res = client.chat.completions.create(
-        model="deepseek-chat",
-        messages=[{"role": "user", "content": prompt}],
-        response_format={"type": "json_object"},
-    )
-    data = json.loads(res.choices[0].message.content)
-
-    # Auto-expand if too short
-    if len(data.get("script", "").split()) < 100:
-        exp_prompt = (
-            f"This script is too short ({len(data.get('script','').split())} words). "
-            "Expand it to 125-145 words across 8-12 one-sentence beats and 6-8 scenes using "
-            "concrete verified details while obeying all Anti-Clanker rules. "
-            f"Facts:\n{facts}\nReturn the exact same JSON schema."
-        )
-        res2 = client.chat.completions.create(
-            model="deepseek-chat",
-            messages=[{"role": "user", "content": exp_prompt}],
-            response_format={"type": "json_object"},
-        )
-        data = json.loads(res2.choices[0].message.content)
-
-    # Auto-wash if clankers or metronome cadence caught
-    if human_wash.scan_clankers(data.get("script", "")) or human_wash.check_rhythm_variance(data.get("script", "")):
-        washed = human_wash.apply_human_wash(client, data["script"])
-        data["script"] = washed["script"]
-    # Guarantee the shipped script is clanker-free: the wash is stochastic, the repair is not.
-    data["script"] = human_wash.break_mechanical_tricolons(data.get("script", ""))
-    for _attempt in range(2):
-        if not human_wash.scan_clankers(data["script"]):
-            break
-        washed = human_wash.apply_human_wash(client, data["script"])
-        data["script"] = human_wash.break_mechanical_tricolons(washed["script"])
-
-    new_script = (data.get("script") or "").strip()
-    if not new_script:
-        raise HTTPException(status_code=502,
-                            detail="DeepSeek returned an empty script. Try generating again.")
-    old_script = (project.get("script") or "").strip()
-
-    project["topic"] = req.topic
-    project["niche"] = req.niche
-    project["title"] = data.get("title", req.topic[:50])
-    project["ai_draft"] = new_script
-    # Regenerating with a NEW topic/prompt must ALWAYS overwrite the editor script (the old
-    # `if not project.get("script")` guard kept showing the previous script forever).
-    project["script"] = new_script
-    project["visual_mode"] = "pixel"
-    project["style_bible"] = data.get("style_bible", project["style_bible"])
-    project["scenes"] = data.get("scenes", [])
-    if new_script != old_script:
-        # New narration invalidates the locked cast/world bible.
-        project["concept_art"] = {}
-    # Deterministic first pass with the locked ids; build_media re-reads the script with
-    # DeepSeek (Pass 2) once the concept art is painted.
-    project["beats"] = _plan_beats(new_script, project.get("beats"),
-                                   project.get("concept_art"))
-    save_project(project)
-    return project
-
-
-class WashTrimReq(BaseModel):
-    script: str
-    target_seconds: int | None = None
-    note: str = ""
+def generate_script(pid: str, body: dict = Body(default={})):
+    p = _load_project(pid)
+    topic = str(body.get("topic") or p.get("topic") or p.get("title") or "").strip()
+    if not topic:
+        raise HTTPException(status_code=400, detail="Enter a topic first.")
+    niche = str(body.get("niche") or p.get("niche") or DEFAULT_NICHES[0]).strip()
+    _set_progress(pid, 5, "Researching facts and drafting script...")
+    result = _generate_script_text(topic, niche)
+    p = _ensure_project_shape(p)
+    p["topic"] = topic
+    p["niche"] = niche
+    p["title"] = str(result.get("title") or p.get("title") or topic[:60])
+    # Script-Review rule: the freshly generated script is ALWAYS written to the
+    # project (never skipped/merged with a stale draft), and the Godot PMD HUD
+    # stays the only dialogue renderer (.ass captions forced off).
+    script_text = str(result.get("script") or "").strip()
+    p["script"] = script_text
+    p["ai_draft"] = script_text
+    _clear_stale_media(p, clear_concept=True)
+    p["last_voiced_script"] = ""
+    p["script_source"] = result.get("source", "")
+    p["wash_caught"] = result.get("caught") or []
+    p["wash_remaining"] = result.get("remaining") or []
+    p["word_count"] = len(script_text.split())
+    p["est_seconds"] = max(1, round(len(script_text.split()) / 2.6))
+    p = _ensure_project_shape(p)
+    p["tracks"]["t1_captions"]["enabled"] = False
+    _save_project(p)
+    _set_progress(pid, 100, "Script ready")
+    return _public_project(p)
 
 
 @app.post("/api/projects/{pid}/wash_or_trim")
-def api_wash_or_trim(pid: str, req: WashTrimReq):
-    project = load_project(pid)
-    client = get_client()
-    target_words = int(req.target_seconds * 2.6) if req.target_seconds else None
-    result = human_wash.apply_human_wash(client, req.script, target_words=target_words, note=req.note)
-    project["script"] = result["script"]
-    save_project(project)
-    return result
+def wash_or_trim(pid: str, body: dict = Body(default={})):
+    p = _load_project(pid)
+    old_script = str(p.get("script") or "").strip()
+    text = str(body.get("script") or old_script).strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Script is empty.")
+    target_seconds = body.get("target_seconds")
+    target_words = None
+    try:
+        if target_seconds:
+            target_words = max(18, int(round(float(target_seconds) * 2.6)))
+            text = _trim_script_words(text, target_seconds)
+    except Exception:
+        target_words = None
+    script = None
+    caught: list = []
+    remaining: list = []
+    client = _deepseek_client()
+    if client is not None:
+        try:
+            res = human_wash.apply_human_wash(
+                client, text, target_words=target_words,
+                note=f"{p.get('topic') or p.get('title')} :: Bubblegum-16 isometric Shorts")
+            script = res.get("script") or text
+            caught = res.get("caught") or []
+            remaining = res.get("remaining") or []
+        except Exception:
+            script = None
+    if not script:
+        caught = human_wash.collect_issues(text)
+        script = human_wash.break_mechanical_tricolons(_tidy_contractions(text))
+        remaining = human_wash.collect_issues(script)
+    script = " ".join(script.split()).strip()
+    p = _ensure_project_shape(p)
+    p["script"] = script
+    if script != old_script:
+        _clear_stale_media(p)
+        p["last_voiced_script"] = ""
+    p["wash_caught"] = caught
+    p["wash_remaining"] = remaining
+    p["word_count"] = len(script.split())
+    p["est_seconds"] = max(1, round(len(script.split()) / 2.6))
+    _save_project(p)
+    return {
+        "script": script,
+        "caught": caught,
+        "remaining": remaining,
+        "word_count": len(script.split()),
+        "est_seconds": p["est_seconds"],
+        "project": _public_project(p),
+    }
 
 
-class BuildMediaReq(BaseModel):
-    script: str
-    voice: str
-    title: str | None = None
-    visual_mode: str | None = None
-    draft: bool = False          # fast preview: Pollinations-tier art + fast encode (CI)
+@app.post("/api/research")
+def research(body: dict = Body(default={})):
+    niche = str(body.get("niche") or DEFAULT_NICHES[0]).strip()
+    seed = str(body.get("seed") or "").strip()
+    client = _deepseek_client() if _api_key() else None
+    try:
+        ideas = research_facts.research_trends(niche, seed, client=client)
+    except Exception:
+        ideas = research_facts.research_trends(niche, seed, client=None)
+    return {"ideas": ideas}
 
 
-class ConceptArtReq(BaseModel):
-    force: bool = False
-    draft: bool = False          # fast preview: start at the keyless Pollinations tier
+@app.post("/api/tts/preview")
+def tts_preview(body: dict = Body(default={})):
+    voice = str(body.get("voice") or DEFAULT_VOICE).strip()
+    out = os.path.join(SHARED_DIR, "voice_preview.mp3")
+    try:
+        tts_engine.preview_to_disk(voice, out, timeout=45.0)
+    except Exception:
+        import shutil
+        import subprocess
+        ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+        try:
+            subprocess.run(
+                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                 "-i", "anullsrc=r=44100:cl=stereo", "-t", "1.2", "-q:a", "9", out],
+                capture_output=True, text=True, timeout=30, check=False)
+        except Exception:
+            pass
+    return {"url": "/shared/voice_preview.mp3", "voice": voice}
+
+
+@app.get("/api/projects/{pid}/progress")
+def project_progress(pid: str):
+    return _get_progress(pid)
 
 
 @app.post("/api/projects/{pid}/plan_concept_art")
-async def api_plan_concept_art(pid: str, req: ConceptArtReq | None = None):
-    """Pass 1: DeepSeek reads the whole script -> locked cast/world bible -> painted PNGs."""
-    try:
-        async with render_lock(pid):
-            project = load_project(pid)
-            project = await asyncio.to_thread(
-                plan_concept_art_for, project, bool(req and req.force), 2, 90,
-                bool(req and req.draft),
-            )
-            set_progress(pid, 100, "Concept art locked.")
-            return {"ok": True, "project": project, "concept_art": project.get("concept_art", {})}
-    except HTTPException:
-        raise
-    except Exception:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=traceback.format_exc())
+def plan_concept_art(pid: str, body: dict = Body(default={})):
+    p = _load_project(pid)
+    if not str(p.get("script") or "").strip():
+        raise HTTPException(status_code=400, detail="Script is empty; generate or write one first.")
+    force = bool(body.get("force"))
+    _set_progress(pid, 5, "Pass 1: locking cast & worlds, painting CC0 8-way sheets...")
+    p["concept_art"] = generate_cast(p, force=force)
+    if force and p.get("beats"):
+        seed = sum(int(a.get("rev", 0) or 0)
+                   for a in (p["concept_art"].get("characters", []) +
+                             p["concept_art"].get("environments", [])))
+        _rechoreo_beats(p, seed=seed)
+    if p.get("tracks", {}).get("v1"):
+        p["status"] = "concept"
+    _set_progress(pid, 100, "CC0 concept previews locked")
+    _save_project(p)
+    return {"project": _public_project(p), "concept_art": p["concept_art"]}
 
 
-class RegenerateConceptReq(BaseModel):
-    kind: str = "character"          # "character" | "environment"
-    id: str
-    visual_dna: str | None = None    # optional edit before repaint
-    new_seed: bool = True            # True -> a fresh look, False -> repaint the same seed
+@app.post("/api/projects/{pid}/generate_cast")
+def generate_cast_endpoint(pid: str, body: dict = Body(default={})):
+    """Re-render the explicit CC0 cast/world previews in projects/{pid}/concept/."""
+    p = _load_project(pid)
+    if not str(p.get("script") or "").strip():
+        raise HTTPException(status_code=400, detail="Script is empty; generate or write one first.")
+    _set_progress(pid, 5, "Painting CC0 actor/creature sheets & Godot world previews...")
+    p["concept_art"] = generate_cast(p, force=bool(body.get("force")))
+    _set_progress(pid, 100, "CC0 cast previews ready")
+    _save_project(p)
+    return {"project": _public_project(p), "concept_art": p["concept_art"]}
+
+
+def _bump_asset_seed(asset: dict) -> None:
+    asset["seed"] = (int(asset.get("seed", 0) or 0) + 101) % 100000
+    asset["rev"] = int(asset.get("rev", 0) or 0) + 1
+
+
+@app.post("/api/projects/{pid}/regenerate_cast")
+def regenerate_cast(pid: str, body: dict = Body(default={})):
+    """Bump cast seed(s), re-render the CC0 cast cards, save project.json."""
+    p = _load_project(pid)
+    if not str(p.get("script") or "").strip():
+        raise HTTPException(status_code=400, detail="Script is empty; generate or write one first.")
+    chars = [c for c in (p["concept_art"].get("characters") or []) if isinstance(c, dict)]
+    if not chars:
+        raise HTTPException(status_code=400, detail="No cast locked yet; run Pass 1 first.")
+    target_id = str(body.get("id") or "").strip()
+    targets = [c for c in chars if c.get("id") == target_id] if target_id else chars
+    if not targets:
+        raise HTTPException(status_code=404, detail=f"character {target_id!r} not found")
+    _set_progress(pid, 10, "Regenerating CC0 cast cards...")
+    for ch in targets:
+        if target_id and body.get("visual_dna") is not None:
+            ch["visual_dna"] = str(body.get("visual_dna") or "").strip()[:280]
+        _bump_asset_seed(ch)
+    _render_concept_art(pid, p["concept_art"], only=[c.get("id") for c in targets])
+    _set_progress(pid, 100, "Cast regenerated")
+    _save_project(p)
+    return _public_project(p)
+
+
+@app.post("/api/projects/{pid}/regenerate_world")
+def regenerate_world(pid: str, body: dict = Body(default={})):
+    """Bump world seed(s), re-render the Godot world preview PNG, save project.json."""
+    p = _load_project(pid)
+    if not str(p.get("script") or "").strip():
+        raise HTTPException(status_code=400, detail="Script is empty; generate or write one first.")
+    envs = [e for e in (p["concept_art"].get("environments") or []) if isinstance(e, dict)]
+    if not envs:
+        raise HTTPException(status_code=400, detail="No worlds locked yet; run Pass 1 first.")
+    target_id = str(body.get("id") or "").strip()
+    targets = [e for e in envs if e.get("id") == target_id] if target_id else envs
+    if not targets:
+        raise HTTPException(status_code=404, detail=f"environment {target_id!r} not found")
+    _set_progress(pid, 10, "Regenerating Godot world preview...")
+    for env in targets:
+        if target_id and body.get("visual_dna") is not None:
+            env["visual_dna"] = str(body.get("visual_dna") or "").strip()[:280]
+        _bump_asset_seed(env)
+    _render_concept_art(pid, p["concept_art"], only=[e.get("id") for e in targets])
+    failed = [e for e in targets if e.get("art_error")]
+    _set_progress(pid, 100, "World regenerated" if not failed else f"World preview error: {failed[0]['art_error'][:80]}")
+    _save_project(p)
+    if failed:
+        raise HTTPException(status_code=502, detail=f"Godot world preview failed: {failed[0]['art_error']}")
+    return _public_project(p)
 
 
 @app.post("/api/projects/{pid}/concept_art/regenerate")
-async def api_regenerate_concept(pid: str, req: RegenerateConceptReq):
-    """Repaint ONE locked AI asset (per-card Regenerate) and re-plan the beats."""
-    try:
-        async with render_lock(pid):
-            project = load_project(pid)
-            script = (project.get("script") or "").strip()
-            concept = _normalize_concept(project.get("concept_art"))
-            bucket = "characters" if req.kind == "character" else "environments"
-            asset = next((a for a in concept[bucket] if str(a.get("id")) == req.id), None)
-            if asset is None:
-                raise HTTPException(status_code=404,
-                                    detail=f"{req.kind} '{req.id}' is not in the concept bible.")
-            if req.visual_dna and req.visual_dna.strip():
-                asset["visual_dna"] = req.visual_dna.strip()
-            if req.new_seed:
-                asset["seed"] = _art_seed(asset.get("seed"), 13 + random.randint(1, 97))
-            set_progress(pid, 20, f"Repainting {asset.get('name') or asset['id']}...")
-            await asyncio.to_thread(_paint_concept_asset, pid, asset, req.kind,
-                                    bool(project.get("draft_mode")))
-            if script:
-                project["beats"] = _plan_beats(script, project.get("beats"), concept)
-            project["concept_art"] = concept
-            save_project(project)
-            set_progress(pid, 100, "Concept art updated.")
-            return {"ok": True, "project": project, "concept_art": concept, "asset": asset}
-    except HTTPException:
-        raise
-    except Exception:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=traceback.format_exc())
-
-
-class RenderPixelReq(BaseModel):
-    voice: str | None = None
-    title: str | None = None
-    draft: bool = False
-
-
-async def _render_pixel_video_locked(pid: str, req: RenderPixelReq | None = None):
-    project = load_project(pid)
-    if req:
-        if req.voice:
-            project["voice"] = req.voice
-        if req.title:
-            project["title"] = req.title.strip()
-
-    project["visual_mode"] = "pixel"
-    draft = bool(req and req.draft) or bool(project.get("draft_mode"))
-    project["draft_mode"] = draft
-    script_text = (project.get("script", "")).strip()
-    if not script_text:
-        raise HTTPException(status_code=400, detail="Script cannot be empty.")
-
-    # ---- Pass 1: lock the cast + world (concept art painted once, reused everywhere) ----
-    set_progress(pid, 6, "Pass 1: designing the locked cast & worlds (concept art)...")
-    project = await asyncio.to_thread(plan_concept_art_for, project, False, 7, 8, draft)
-    concept = _normalize_concept(project.get("concept_art"))
-
-    # ---- Pass 2: reread the script WITH the locked bible -> literal sentence beats ----
-    set_progress(pid, 12, "Pass 2: rereading the script against the locked concept art...")
-    beats = _plan_beats(script_text, project.get("beats") or [], concept)
-    try:
-        staged = await asyncio.to_thread(_request_beats, get_client(), script_text, concept)
-        if staged:
-            beats = _plan_beats(script_text, staged, concept) or beats
-    except Exception:
-        traceback.print_exc()
-    if not beats:
-        beats = _plan_beats(script_text, None, concept)
-    if not beats:
-        raise HTTPException(status_code=400, detail="Could not plan narration beats from the script.")
-    project["beats"] = beats
-    save_project(project)
-    set_progress(pid, 15, f"Planned {len(beats)} narration-synced pixel beats.")
-
-    ep_dir = os.path.join("projects", pid)
-    media_dir = os.path.join(ep_dir, "media")
-    t1 = project["tracks"]["t1_captions"]
-
-    set_progress(pid, 16, "Generating human voiceover & captions...")
-    tts_res = await _render_voice(
-        script_text, project["voice"], ep_dir,
-        font_size=int(t1.get("font_size", 78)),
-        color_hex=t1.get("color", "#FFFF00"),
-        margin_v=int(t1.get("margin_v", 340)),
-    )
-    project["last_voiced_script"] = script_text
-    project["voice_words"] = tts_res.get("words") or []
-    project["tracks"]["a1_voice"]["src"] = f"/projects/{pid}/voice.mp3"
-    project["tracks"]["t1_captions"]["src"] = f"/projects/{pid}/subs.ass"
-
-    # Force-matched clip lengths: edge-tts WordBoundary stamps -> exact cut points.
-    beat_durs = _beat_durations(beats, tts_res.get("words"), tts_res["duration"])
-    set_progress(pid, 20, f"Painting beat 0/{len(beats)} (AI pixel art)...")
-    project["tracks"]["v1"] = await asyncio.to_thread(
-        _render_beat_clips, pid, beats, beat_durs, media_dir, concept,
-        20, 65, draft,
-    )
-    out_mp4 = os.path.join(ep_dir, "final.mp4")
-    set_progress(pid, 90, "Stitching 1080p60 final.mp4...")
-    comp = await asyncio.to_thread(media_engine.compile_timeline, project, out_mp4, ".", draft)
-    if not comp["ok"]:
-        raise HTTPException(status_code=500, detail=f"FFmpeg render error: {comp['error']}")
-
-    project["final_video"] = f"/projects/{pid}/final.mp4"
-    project["status"] = "rendered"
-    save_project(project)
-    set_progress(pid, 100, "Done!")
-    return project
-
+def regenerate_concept(pid: str, body: dict = Body(default={})):
+    p = _load_project(pid)
+    p = _ensure_project_shape(p)
+    kind = str(body.get("kind") or "").strip().lower()
+    aid = str(body.get("id") or "").strip()
+    if kind not in ("character", "character_art", "char", "environment", "env", "world", "environment_art"):
+        raise HTTPException(status_code=400, detail="kind must be 'character' or 'environment'")
+    is_char = kind.startswith("char")
+    assets = p["concept_art"].get("characters" if is_char else "environments") or []
+    target = next((a for a in assets if a.get("id") == aid), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"{kind} {aid!r} not found")
+    if body.get("visual_dna") is not None:
+        target["visual_dna"] = str(body.get("visual_dna") or "").strip()[:280]
+    if body.get("new_seed", True):
+        _bump_asset_seed(target)
+    else:
+        target["rev"] = int(target.get("rev", 0) or 0) + 1
+    _render_concept_art(pid, p["concept_art"], only=[aid])
+    if target.get("art_error"):
+        raise HTTPException(status_code=502, detail=f"Concept render failed: {target['art_error']}")
+    seed = sum(int(a.get("rev", 0) or 0)
+               for a in (p["concept_art"].get("characters", []) +
+                         p["concept_art"].get("environments", [])))
+    if p.get("beats"):
+        _rechoreo_beats(p, seed=seed)
+    _set_progress(pid, 100, f"Repainted {aid}")
+    _save_project(p)
+    return {"project": _public_project(p)}
 
 
 @app.post("/api/projects/{pid}/build_media")
-async def api_build_media(pid: str, req: BuildMediaReq):
-    try:
-        async with render_lock(pid):
-            return await _build_media_locked(pid, req)
-    except HTTPException:
-        raise
-    except Exception:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=traceback.format_exc())
-
-
-async def _build_media_locked(pid: str, req: BuildMediaReq):
-    project = load_project(pid)
-    script_text = req.script.strip()
-    if not script_text:
-        raise HTTPException(status_code=400, detail="Script cannot be empty.")
-
-    if req.title:
-        project["title"] = req.title.strip()
-    project["script"] = script_text
-    project["voice"] = req.voice
-    project["visual_mode"] = "pixel"
-
-    save_project(project)
-    set_progress(pid, 5, "Pixel mode: planning narration-synced beats (Dead Cells style)...")
-    # Already inside render_lock(pid): call the unlocked implementation, not the wrapper.
-    # Beats drive V1; there is no procedural cast/storyboard pass any more.
-    return await _render_pixel_video_locked(
-        pid, RenderPixelReq(voice=req.voice, title=req.title, draft=req.draft)
-    )
-
-
-@app.post("/api/projects/{pid}/upload_clip")
-async def api_upload_clip(pid: str, clip_id: str = Form(...), file: UploadFile = File(...)):
-    project = load_project(pid)
-    media_dir = os.path.join("projects", pid, "media")
-    os.makedirs(media_dir, exist_ok=True)
-    dest_name = f"custom_{clip_id}_{file.filename}"
-    dest_path = os.path.join(media_dir, dest_name)
-    with open(dest_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
-
-    for c in project["tracks"]["v1"]:
-        if c["id"] == clip_id:
-            c["src"] = f"/projects/{pid}/media/{dest_name}"
-            c["type"] = "image" if dest_name.lower().endswith((".png", ".jpg", ".jpeg", ".webp")) else "video"
-            break
-    save_project(project)
-    return project
-
-
-class AiEditReq(BaseModel):
-    instruction: str
-
-
-@app.post("/api/projects/{pid}/ai_edit")
-async def api_ai_edit(pid: str, req: AiEditReq):
-    try:
-        return await _ai_edit_locked(pid, req)
-    except HTTPException:
-        raise
-    except Exception:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=traceback.format_exc())
-
-
-async def _ai_edit_locked(pid: str, req: AiEditReq):
-    project = load_project(pid)
-    tracks = project.setdefault("tracks", {})
-    tracks.setdefault("v1", [])
-    tracks.setdefault("t1_captions", {"enabled": True, "font_size": 78, "color": "#FFFF00", "margin_v": 340, "src": ""})
-    tracks.setdefault("a1_voice", {"src": "", "volume": 1.0, "muted": False})
-    tracks.setdefault("a2_music", {"src": "", "volume": 0.12, "muted": False})
-    project.setdefault("script", "")
-    before_font = int(tracks["t1_captions"].get("font_size", 78))
-    before_music_vol = float(tracks["a2_music"].get("volume", 0.12))
-    client = get_client()
-    prompt = f"""You are a 6,000-hour senior DaVinci Resolve & viral Shorts editor.
-Current Project JSON:
-{json.dumps({"script": project["script"], "tracks": project["tracks"]}, indent=2)}
-
-User Edit Request: "{req.instruction}"
-
-Return ONLY valid JSON:
-{{
-  "reply": "short, concrete response explaining what you changed",
-  "operations": [
-    {{"action": "remove_clip|trim_clip|reorder_clips|update_audio|update_captions|rewrite_script", "params": {{}}}}
-  ],
-  "auto_render": true
-}}
-Supported params:
-- remove_clip: {{"clip_id": "clip_2"}}
-- trim_clip: {{"clip_id": "clip_1", "duration": 2.5, "trim_in": 0.0}}
-- reorder_clips: {{"order": ["clip_2", "clip_1", ...]}}
-- update_audio: {{"track": "a1_voice|a2_music", "volume": 0.1, "muted": false, "src": "/shared/..."}}
-- update_captions: {{"enabled": true, "font_size": 84, "color": "#00FFAA", "margin_v": 340}}
-- rewrite_script: {{"script": "new full script"}}"""
-
-    res = client.chat.completions.create(
-        model="deepseek-chat",
-        messages=[{"role": "user", "content": prompt}],
-        response_format={"type": "json_object"},
-    )
-    ai_res = json.loads(res.choices[0].message.content)
-    if not isinstance(ai_res, dict):
-        raise HTTPException(status_code=502, detail="AI editor returned malformed JSON (not an object).")
-    ops = ai_res.get("operations") or []
-    if not isinstance(ops, list):
-        ops = []
-
-    for op in ops:
-        if not isinstance(op, dict):
-            continue
-        act = op.get("action")
-        p = op.get("params") if isinstance(op.get("params"), dict) else {}
-        if act == "remove_clip":
-            tracks["v1"] = [c for c in tracks["v1"] if c["id"] != p.get("clip_id")]
-        elif act == "trim_clip":
-            for c in tracks["v1"]:
-                if c["id"] == p.get("clip_id"):
-                    if p.get("duration") is not None:
-                        c["duration"] = max(0.8, float(p["duration"]))
-                    if p.get("trim_in") is not None:
-                        c["trim_in"] = max(0.0, float(p["trim_in"]))
-        elif act == "reorder_clips" and isinstance(p.get("order"), list):
-            by_id = {c["id"]: c for c in tracks["v1"]}
-            ordered = [by_id[cid] for cid in p["order"] if cid in by_id]
-            seen = {c["id"] for c in ordered}
-            tracks["v1"] = ordered + [c for c in tracks["v1"] if c["id"] not in seen]
-        elif act == "update_audio":
-            name = p.get("track") if p.get("track") in ("a1_voice", "a2_music") else "a2_music"
-            trk = tracks.setdefault(name, {"src": "", "volume": 0.12, "muted": False})
-            if p.get("volume") is not None:
-                trk["volume"] = min(2.0, max(0.0, float(p["volume"])))
-            if p.get("muted") is not None:
-                trk["muted"] = bool(p["muted"])
-            if p.get("src"):
-                trk["src"] = str(p["src"])
-        elif act == "update_captions":
-            t1 = tracks["t1_captions"]
-            if p.get("enabled") is not None:
-                t1["enabled"] = bool(p["enabled"])
-            if p.get("font_size") is not None:
-                t1["font_size"] = min(160, max(24, int(float(p["font_size"]))))
-            if p.get("color"):
-                t1["color"] = str(p["color"])
-            if p.get("margin_v") is not None:
-                t1["margin_v"] = min(1200, max(0, int(float(p["margin_v"]))))
-        elif act == "rewrite_script" and str(p.get("script", "")).strip():
-            project["script"] = str(p["script"]).strip()
-            v1 = tracks["v1"]
-
-    if not tracks["v1"]:
-        save_project(project)
-        raise HTTPException(status_code=400, detail="That edit would remove every clip on V1. Timeline left unchanged; ask the AI to trim instead of delete.")
-
-    # Keep the stored beat plan parallel to V1: structural edits (remove/reorder/custom upload)
-    # that break the 1:1 beat->clip mapping drop it, so a later rebuild re-plans from the
-    # script instead of trusting cuts that no longer match the narration.
-    old_beats = project.get("beats") or []
-    if old_beats:
-        by_line = {b.get("narration_line"): b for b in old_beats}
-        kept = [by_line.get(c.get("narration_line") or "") for c in tracks["v1"]]
-        project["beats"] = kept if all(kept) else []
-
-    # Deterministic intent safety net: LLMs occasionally return an operation with empty params,
-    # so verify the two most common directions actually landed before re-rendering.
-    low = req.instruction.lower()
-    t1 = tracks["t1_captions"]
-    if re.search(r"caption|subtitle|text", low) and re.search(r"bigger|larger|increase|huge", low):
-        if int(t1.get("font_size", 78)) <= before_font:
-            t1["font_size"] = min(140, int(round(before_font * 1.15)))
-    a2 = tracks["a2_music"]
-    if re.search(r"music|background|soundtrack|audio", low) and re.search(r"lower|quieter|reduce|softer|down", low):
-        if float(a2.get("volume", 0.12)) >= before_music_vol:
-            a2["volume"] = round(max(0.02, before_music_vol * 0.6), 3)
-
-    save_project(project)
-    if ai_res.get("auto_render", True):
-        project = await api_mend_and_render(pid)
-    return {"reply": ai_res.get("reply", "Edits applied."), "project": project}
+def build_media(pid: str, body: dict = Body(default={})):
+    p = _load_project(pid)
+    p = _ensure_project_shape(p)
+    for key in ("script", "voice", "title"):
+        if body.get(key) is not None:
+            p[key] = body[key]
+    p["visual_mode"] = "pixel"
+    p["engine"] = "bubblegum16-iso"
+    p["fast_render"] = bool(body.get("draft"))
+    p["script"] = str(p.get("script") or "").strip()
+    if not p["script"]:
+        raise HTTPException(status_code=400, detail="Script is empty; write or generate one first.")
+    _save_project(p)
+    p = _prepare_media(pid, p, fast=bool(body.get("draft")))
+    return _public_project(p)
 
 
 @app.post("/api/projects/{pid}/mend_and_render")
-async def api_mend_and_render(pid: str):
-    try:
-        async with render_lock(pid):
-            return await _mend_and_render_locked(pid)
-    except HTTPException:
-        raise
-    except Exception:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=traceback.format_exc())
-
-
-async def _mend_and_render_locked(pid: str):
-    project = load_project(pid)
-    ep_dir = os.path.join("projects", pid)
-    t1 = project["tracks"]["t1_captions"]
-    draft = bool(project.get("draft_mode"))
-
-    set_progress(pid, 15, "Generating human voiceover & captions...")
-
-    # Re-generate voice/subs if script changed or subs need restyling
-    script_changed = project["script"].strip() != project.get("last_voiced_script", "").strip()
-    voice_path = os.path.join(ep_dir, "voice.mp3")
-    subs_path = os.path.join(ep_dir, "subs.ass")
-    saved_words = project.get("voice_words") or []
-    if script_changed or not os.path.exists(voice_path):
-        tts_res = await _render_voice(
-            project["script"], project["voice"], ep_dir,
-            font_size=int(t1.get("font_size", 78)),
-            color_hex=t1.get("color", "#FFFF00"),
-            margin_v=int(t1.get("margin_v", 340)),
-        )
-        project["last_voiced_script"] = project["script"]
-        project["voice_words"] = tts_res.get("words") or []
-        project["tracks"]["a1_voice"]["src"] = f"/projects/{pid}/voice.mp3"
-        project["tracks"]["t1_captions"]["src"] = f"/projects/{pid}/subs.ass"
-        voice_dur = tts_res["duration"]
-    elif saved_words:
-        # Script unchanged: the narration is already on disk, and only the caption style can
-        # differ. Rebuild subs.ass from the stored WordBoundary stamps instead of streaming
-        # the whole voiceover again (edge-tts runs at ~1x realtime, so this saves seconds
-        # to a minute on every AI edit that only restyles captions or ducks the music).
-        tts_engine.build_ass_from_words(
-            saved_words, subs_path,
-            font_size=int(t1.get("font_size", 78)),
-            color_hex=t1.get("color", "#FFFF00"),
-            margin_v=int(t1.get("margin_v", 340)),
-        )
-        voice_dur = await asyncio.to_thread(tts_engine.get_audio_duration, voice_path)
-    else:
-        # Legacy project without stored word stamps: synthesize once to capture them.
-        tts_res = await _render_voice(
-            project["script"], project["voice"], ep_dir,
-            font_size=int(t1.get("font_size", 78)),
-            color_hex=t1.get("color", "#FFFF00"),
-            margin_v=int(t1.get("margin_v", 340)),
-        )
-        project["voice_words"] = tts_res.get("words") or []
-        voice_dur = tts_res["duration"]
-
-    # AI Mend: a rewritten script invalidates the old beats, so re-plan + re-render them;
-    # otherwise just stretch/align the existing clips to cover voice_dur + xfade overlap.
-    stored = project.get("concept_art") or {}
-    concept = _normalize_concept(stored)
-    if not (stored.get("characters") and stored.get("environments")):
-        set_progress(pid, 14, "Pass 1: rebuilding the locked cast & worlds...")
-        project = await asyncio.to_thread(plan_concept_art_for, project, False, 14, 6, draft)
-        concept = _normalize_concept(project.get("concept_art"))
-    v1 = project["tracks"]["v1"]
-    if script_changed or not v1:
-        script_text = project["script"].strip()
-        # A stored plan only helps when the script itself did not change.
-        beats = [] if script_changed else _plan_beats(script_text, project.get("beats") or [], concept)
-        if not beats or _word_coverage(beats, script_text) < 0.995:
-            beats = _plan_beats(script_text, None, concept)
-        try:
-            staged = await asyncio.to_thread(_request_beats, get_client(), script_text, concept)
-            beats = _plan_beats(script_text, staged, concept) or beats
-        except Exception:
-            traceback.print_exc()
-        if not beats:
-            raise HTTPException(status_code=400, detail="Could not plan narration beats from the script.")
-        project["beats"] = beats
-        beat_durs = _beat_durations(beats, project.get("voice_words") or [], voice_dur)
-        media_dir = os.path.join(ep_dir, "media")
-        set_progress(pid, 70 if script_changed else 15, "Painting narration-synced beats (AI pixel art)...")
-        project["tracks"]["v1"] = await asyncio.to_thread(
-            _render_beat_clips, pid, beats, beat_durs, media_dir, concept,
-            20, 65, draft,
-        )
-    elif v1:
-        stored_beats = project.get("beats") or []
-        exact = []
-        if _beats_are_locked(stored_beats, project["script"]) and len(stored_beats) == len(v1):
-            # Voice regenerated for the same script: keep every cut on its spoken word
-            # instead of merely stretching the old clips proportionally.
-            exact = _beat_durations(stored_beats, project.get("voice_words") or [], voice_dur)
-        if exact:
-            for c, d in zip(v1, exact):
-                c["duration"] = d
-        else:
-            xfade_total = XFADE_DUR * max(0, len(v1) - 1)
-            needed = voice_dur + xfade_total
-            current = sum(float(c.get("duration", 3.0)) for c in v1)
-            if current > 0 and abs(current - needed) > 0.3:
-                ratio = needed / current
-                for c in v1:
-                    c["duration"] = max(1.0, round(float(c["duration"]) * ratio, 2))
-
-    out_mp4 = os.path.join(ep_dir, "final.mp4")
-    set_progress(pid, 90, "Stitching 1080p60 final.mp4...")
-    comp = await asyncio.to_thread(media_engine.compile_timeline, project, out_mp4, ".", draft)
-    if not comp["ok"]:
-        raise HTTPException(status_code=500, detail=f"FFmpeg render error: {comp['error']}")
-
-    project["final_video"] = f"/projects/{pid}/final.mp4"
-    project["status"] = "rendered"
-    save_project(project)
-    set_progress(pid, 100, "Done!")
-    return project
+def mend_and_render(pid: str, body: dict = Body(default={})):
+    p = _load_project(pid)
+    if not godot_engine.status().get("connected"):
+        raise HTTPException(status_code=503,
+                            detail="Godot 4.8 is required for rendering (install Godot 4.8 or set GODOT_BIN).")
+    if not str(p.get("script") or "").strip():
+        raise HTTPException(status_code=400, detail="Script is empty; write or generate one first.")
+    fast = bool(body.get("fast", p.get("fast_render", False)))
+    with _RENDER_LOCK:
+        _set_progress(pid, 5, "Re-rendering final 1080x1920 mp4...")
+        _compile_project(p, fast=fast, pct_from=20)
+        _set_progress(pid, 100, "Render complete", final_video=p.get("final_video", ""),
+                      final_rev=p.get("final_rev", 0))
+        _save_project(p)
+    return _public_project(p)
 
 
 @app.get("/api/projects/{pid}/download")
-def api_download(pid: str):
-    out_mp4 = os.path.join("projects", pid, "final.mp4")
-    if not os.path.exists(out_mp4):
-        raise HTTPException(status_code=404, detail="Video not rendered yet.")
-    return FileResponse(
-        out_mp4,
-        media_type="video/mp4",
-        headers={"Content-Disposition": f'attachment; filename="{pid}.mp4"'},
-    )
+def download_project(pid: str):
+    p = _load_project(pid)
+    path = os.path.join(_project_dir(pid), "final.mp4")
+    if not p.get("final_video") or not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="No rendered video yet.")
+    return FileResponse(path, media_type="video/mp4", filename=f"{pid}.mp4")
+
+
+def _probe_duration(path: str) -> float:
+    import shutil
+    import subprocess
+    ffprobe = shutil.which("ffprobe") or "ffprobe"
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nw=1:nk=1", path],
+            capture_output=True, text=True, timeout=30)
+        for line in proc.stdout.strip().splitlines():
+            try:
+                val = float(line.strip())
+                if val > 0:
+                    return val
+            except ValueError:
+                continue
+    except Exception:
+        pass
+    return 0.0
+
+
+@app.post("/api/projects/{pid}/upload_clip")
+async def upload_clip(pid: str, clip_id: str = Form(...), file: UploadFile = File(...)):
+    import shutil
+    import subprocess
+    p = _load_project(pid)
+    p = _ensure_project_shape(p)
+    clips = p["tracks"]["v1"]
+    clip = next((c for c in clips if c.get("id") == clip_id), None)
+    if clip is None:
+        raise HTTPException(status_code=404, detail=f"Clip {clip_id!r} not found")
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    fname = file.filename or "upload"
+    ctype = (file.content_type or "").lower()
+    ext = os.path.splitext(fname)[1].lower()
+    is_image = ctype.startswith("image/") or ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+    if not ext:
+        ext = ".png" if is_image else ".mp4"
+    updir = os.path.join(_project_dir(pid), "clips", "uploads")
+    os.makedirs(updir, exist_ok=True)
+    stamp = int(time.time() * 1000)
+    safe_id = "".join(ch for ch in str(clip_id) if ch.isalnum() or ch in "-_") or "clip"
+    raw_path = os.path.join(updir, f"raw_{safe_id}_{stamp}{ext}")
+    with open(raw_path, "wb") as fh:
+        fh.write(data)
+    ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+    out_name = f"upload_{safe_id}_{stamp}.mp4"
+    out_path = os.path.join(updir, out_name)
+    kf_name = f"upload_{safe_id}_{stamp}.jpg"
+    kf_path = os.path.join(updir, kf_name)
+    vf = ("scale=1080:1920:force_original_aspect_ratio=decrease,"
+          "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=30,"
+          "scale=in_range=auto:out_range=tv,format=yuv420p")
+    try:
+        dur = float(clip.get("duration") or 0) or 3.0
+        if is_image:
+            cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                   "-loop", "1", "-t", f"{dur:.3f}", "-i", raw_path,
+                   "-vf", vf, "-r", "30", "-c:v", "libx264", "-preset", "veryfast",
+                   "-crf", "20", "-pix_fmt", "yuv420p", "-color_range", "tv",
+                   "-colorspace", "bt709", "-an", "-movflags", "+faststart", out_path]
+        else:
+            cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                   "-i", raw_path, "-vf", vf, "-r", "30", "-c:v", "libx264",
+                   "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                   "-color_range", "tv", "-colorspace", "bt709", "-an",
+                   "-movflags", "+faststart", out_path]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+        if proc.returncode != 0:
+            raise HTTPException(status_code=400,
+                                detail=f"Could not process upload: {(proc.stderr or '')[-300:]}")
+        subprocess.run(
+            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-ss", "0.05",
+             "-i", out_path, "-frames:v", "1", "-vf", "scale=540:960", "-q:v", "3", kf_path],
+            capture_output=True, text=True, timeout=60)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not process upload: {e}") from e
+    new_dur = _probe_duration(out_path) or dur
+    clip["src"] = f"/projects/{pid}/clips/uploads/{out_name}"
+    clip["keyframe_src"] = f"/projects/{pid}/clips/uploads/{kf_name}"
+    clip["duration"] = round(float(new_dur), 3)
+    clip["mime"] = "video/mp4"
+    clip["uploaded"] = True
+    bidx = clip.get("beat_idx")
+    if isinstance(bidx, int) and 0 <= bidx < len(p.get("beats") or []):
+        p["beats"][bidx]["duration"] = clip["duration"]
+    if p.get("status") in ("rendered", "ready"):
+        p["status"] = "media"
+    _save_project(p)
+    _set_progress(pid, 100, f"Uploaded new clip for {clip_id}")
+    out = _public_project(p)
+    out["uploaded_clip"] = clip
+    return out
+
+
+def _apply_ai_edit(instruction: str, p: dict) -> tuple[list[str], dict]:
+    """Deterministic senior-editor intents on the timeline (no randomness)."""
+    import re as _re
+    txt = " ".join(str(instruction or "").lower().split())
+    t1 = p["tracks"]["t1_captions"]
+    a1 = p["tracks"]["a1_voice"]
+    a2 = p["tracks"]["a2_music"]
+    notes: list[str] = []
+    if _re.search(r"\b(caption|subtitle|text)s?\b", txt):
+        if _re.search(r"\b(big|bigger|larger|huge|increase|grow)\b", txt):
+            old = int(t1.get("font_size", 78) or 78)
+            t1["font_size"] = int(_clamp(old + 14, 24, 180))
+            notes.append(f"captions bigger ({old} -> {t1['font_size']})")
+        if _re.search(r"\b(small|smaller|tiny|shrink|reduce)\b", txt):
+            old = int(t1.get("font_size", 78) or 78)
+            t1["font_size"] = int(_clamp(old - 12, 24, 180))
+            notes.append(f"captions smaller ({old} -> {t1['font_size']})")
+        if _re.search(r"\b(higher|lift)\b", txt):
+            old = int(t1.get("margin_v", 340) or 340)
+            t1["margin_v"] = int(_clamp(old - 60, 0, 1600))
+            notes.append(f"captions moved up (margin {old} -> {t1['margin_v']})")
+        if _re.search(r"\b(lower|down)\b", txt) and not _re.search(r"\b(music|bgm|volume)\b", txt):
+            old = int(t1.get("margin_v", 340) or 340)
+            t1["margin_v"] = int(_clamp(old + 60, 0, 1600))
+            notes.append(f"captions moved down (margin {old} -> {t1['margin_v']})")
+        if _re.search(r"\b(off|disable|hide)\b", txt):
+            t1["enabled"] = False
+            notes.append("captions disabled")
+        if _re.search(r"\b(on|enable|show)\b", txt):
+            # The stage HUD always shows dialogue; .ass overlays stay off.
+            t1["enabled"] = False
+            notes.append("dialogue shown in the stage HUD (no .ass overlay)")
+    color_map = {
+        "red": "#ff2674", "pink": "#ff7ad9", "yellow": "#ffd100",
+        "white": "#fafdff", "cyan": "#22e3ff", "blue": "#38a3ff",
+        "green": "#3ddc97", "orange": "#ff9f45",
+    }
+    for cname, hexv in color_map.items():
+        if _re.search(rf"\b{cname}\b", txt) and _re.search(r"\b(caption|subtitle|text|color|colour)\b", txt):
+            if str(t1.get("color", "")).lower() != hexv:
+                t1["color"] = hexv
+                notes.append(f"caption color -> {cname}")
+            break
+    music_ctx = _re.search(r"\b(music|bgm|background|track)\b", txt) or "duck" in txt
+    if music_ctx:
+        if _re.search(r"\b(mute|silence|kill|remove)\b", txt):
+            a2["muted"] = True
+            notes.append("music muted")
+        if _re.search(r"\b(lower|quieter|down|duck|reduce|less|softer|drop)\b", txt):
+            old = float(a2.get("volume", 0.12) or 0.12)
+            a2["muted"] = False
+            a2["volume"] = round(max(0.0, min(1.0, old * 0.5)), 3)
+            notes.append(f"music volume lowered ({old} -> {a2['volume']})")
+        if _re.search(r"\b(louder|up|raise|more|boost)\b", txt):
+            old = float(a2.get("volume", 0.12) or 0.12)
+            a2["muted"] = False
+            a2["volume"] = round(max(0.0, min(1.0, old * 1.8 + 0.02)), 3)
+            notes.append(f"music volume raised ({old} -> {a2['volume']})")
+    if _re.search(r"\b(mute|silence)\b", txt) and _re.search(r"\b(voice|narration|vocals?)\b", txt):
+        a1["muted"] = True
+        notes.append("narration muted")
+    if _re.search(r"\b(unmute|restore)\b", txt) and _re.search(r"\b(voice|narration|music)\b", txt):
+        a1["muted"] = False
+        a2["muted"] = False
+        notes.append("audio restored")
+    if _re.search(r"\b(voice|narrator)\b", txt) and _re.search(r"\b(woman|female|girl)\b", txt):
+        female = next((v for v in getattr(tts_engine, "VOICES", []) if v.endswith("Neural")
+                       and v.split("-")[-1].startswith(("Aria", "Jenny", "Emma", "Ava", "Sonia", "Michelle"))), "")
+        if female and p.get("voice") != female:
+            old = p.get("voice")
+            p["voice"] = female
+            notes.append(f"voice -> {female.split('-')[-1]} (was {old})")
+    if _re.search(r"\b(man|male|guy|boy)\b", txt) and _re.search(r"\b(voice|narrator)\b", txt):
+        male = next((v for v in getattr(tts_engine, "VOICES", []) if v.endswith("Neural")
+                     and v.split("-")[-1].startswith(("Guy", "Andrew", "Brian", "Christopher", "Eric"))), "")
+        if male and p.get("voice") != male:
+            old = p.get("voice")
+            p["voice"] = male
+            notes.append(f"voice -> {male.split('-')[-1]} (was {old})")
+    return notes, {"clips": len(p["tracks"].get("v1") or [])}
+
+
+@app.post("/api/projects/{pid}/ai_edit")
+def ai_edit(pid: str, body: dict = Body(default={})):
+    p = _load_project(pid)
+    if not (p.get("tracks", {}).get("v1")) and not (p.get("final_video") or p.get("beats")):
+        raise HTTPException(status_code=400, detail="No timeline to edit yet; build the media first.")
+    instruction = str(body.get("instruction") or "").strip()
+    if not instruction:
+        raise HTTPException(status_code=400, detail="Say what you want changed.")
+    notes, _meta = _apply_ai_edit(instruction, p)
+    if not notes:
+        reply = ("I kept the timeline as is. Try: 'make captions bigger', 'lower the music', "
+                 "'caption color pink', or 'mute the music'.")
+        return {"reply": reply, "project": _public_project(p), "changed": False}
+    fast = bool(body.get("fast", p.get("fast_render", False)))
+    with _RENDER_LOCK:
+        _set_progress(pid, 15, "AI Editor applying changes...")
+        _compile_project(p, fast=fast, pct_from=40)
+        _set_progress(pid, 100, "AI edit applied & re-rendered",
+                      final_video=p.get("final_video", ""), final_rev=p.get("final_rev", 0))
+        _save_project(p)
+    reply = "Applied: " + "; ".join(notes) + ". Re-rendered final.mp4."
+    return {"reply": reply, "project": _public_project(p), "changed": True, "applied": notes}
+
+
+@app.post("/api/projects/{pid}/update_clip_beat")
+def update_clip_beat(pid: str, body: dict = Body(default={})):
+    """Edit one beat and rebuild the Godot stage script (optionally re-render).
+
+    The Godot Movie Maker renders the whole sentence timeline in one pass, so
+    there are no per-beat V1 clips: beats are addressed directly by
+    `beat_idx` (or a `clip_XX` id whose number maps to beat XX).
+    """
+    p = _load_project(pid)
+    p = _ensure_project_shape(p)
+    beats = p.get("beats") or []
+    bidx = body.get("beat_idx")
+    clip_id = str(body.get("clip_id") or body.get("id") or "").strip()
+    if not isinstance(bidx, int) and clip_id:
+        m = re.search(r"(\d+)$", clip_id)
+        if m:
+            bidx = int(m.group(1)) - 1
+    if not isinstance(bidx, int) or not (0 <= bidx < len(beats)):
+        raise HTTPException(status_code=404, detail="Beat not found; build the media first.")
+    beat = beats[bidx]
+    for key in ("action", "mood", "facing", "prop", "emote", "tile", "character_id", "environment_id"):
+        if body.get(key) is not None:
+            beat[key] = body[key]
+    if "emote" in body:
+        em = body.get("emote")
+        beat["emote"] = em if em in pe.EMOTES else None
+    if "prop" in body:
+        pr = body.get("prop")
+        beat["prop"] = pr if pr in pe.PROPS else None
+    if body.get("character_id") is not None:
+        ch = _find_char(p, beat.get("character_id"))
+        beat["character_id"] = ch.get("id")
+        beat["speaker"] = ch.get("name") or beat.get("speaker")
+        beat["accent"] = _snap(ch.get("accent") or "#ff2674")
+    if body.get("environment_id") is not None:
+        env = _find_env(p, beat.get("environment_id"))
+        beat["environment_id"] = env.get("id")
+        beat["biome"] = env.get("biome", beat.get("biome"))
+        beat["blueprint"] = [dict(b) for b in env.get("blueprint", [])]
+    beat["action"] = _norm_action(beat.get("action"))
+    beat["mood"] = _norm_mood(beat.get("mood"), beat.get("mood") or "talking")
+    beat["facing"] = _norm_facing(beat.get("facing"), bidx)
+    if body.get("tile") is not None:
+        beat["tile"] = _norm_tile(body.get("tile"), bidx)
+    beat["clip"] = None
+    p["choreography"] = [
+        {**c, "tile": beat.get("tile") if c.get("index") == bidx else c.get("tile"),
+         "facing": beat.get("facing") if c.get("index") == bidx else c.get("facing"),
+         "action": beat.get("action") if c.get("index") == bidx else c.get("action"),
+         "mood": beat.get("mood") if c.get("index") == bidx else c.get("mood"),
+         "prop": beat.get("prop") if c.get("index") == bidx else c.get("prop"),
+         "emote": beat.get("emote") if c.get("index") == bidx else c.get("emote")}
+        for c in (p.get("choreography") or [])
+    ]
+    _set_progress(pid, 20, f"Hot-reloading beat {bidx + 1}...")
+    _write_stage_script(p)
+    _save_project(p)
+    if bool(body.get("render", False)):
+        with _RENDER_LOCK:
+            _compile_project(p, fast=bool(body.get("draft", p.get("fast_render", False))), pct_from=70)
+            _save_project(p)
+    _set_progress(pid, 100, f"Beat {bidx + 1} hot-reloaded")
+    clips = p["tracks"].get("v1") or []
+    clip = clips[bidx] if 0 <= bidx < len(clips) else None
+    return {"clip": clip, "beat": beat, "project": _public_project(p)}
+

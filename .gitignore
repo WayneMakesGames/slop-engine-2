@@ -18,6 +18,7 @@ venv/
 
 # ---- scratch / dev artifacts ----------------------------------------------
 /_*
+tests/_*
 *.log
 static/*.bak
 _poll_test.png

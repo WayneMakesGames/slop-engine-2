@@ -1,0 +1,27 @@
+; Engine configuration file.
+; Bubblegum-16 Godot 4.3+ Cutscene Engine (verified on Godot 4.8, gl_compatibility).
+config_version=5
+
+[application]
+
+config/name="Bubblegum Cutscene Stage"
+run/main_scene="res://Main.tscn"
+config/features=PackedStringArray("4.8", "GL Compatibility")
+
+[display]
+
+window/size/viewport_width=270
+window/size/viewport_height=480
+window/size/window_width_override=1080
+window/size/window_height_override=1920
+window/stretch/mode="viewport"
+window/stretch/aspect="keep"
+
+[rendering]
+
+textures/canvas_textures/default_texture_filter=0
+renderer/rendering_method="forward_plus"
+renderer/rendering_method.mobile="mobile"
+viewport/hdr_2d=true
+environment/defaults/default_clear_color=Color(0.0862745, 0.0901961, 0.101961, 1)
+2d/snap/snap_2d_transforms_to_pixel=false

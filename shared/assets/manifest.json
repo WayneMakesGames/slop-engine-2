@@ -1,0 +1,310 @@
+{
+ "license": "CC0 1.0 Universal (public domain, commercial-safe)",
+ "generated_by": "asset_pack.py",
+ "palette": "Bubblegum-16",
+ "packs": [
+  {
+   "dir": "cc0_dungeon",
+   "name": "Isometric Miniature Dungeon (Kenney, CC0)",
+   "license": "CC0 1.0",
+   "source": "https://opengameart.org/content/isometric-miniature-dungeon",
+   "pngs": 747
+  },
+  {
+   "dir": "cc0_library",
+   "name": "Isometric Miniature Library (Kenney, CC0)",
+   "license": "CC0 1.0",
+   "source": "https://opengameart.org/content/isometric-miniature-library",
+   "pngs": 291
+  },
+  {
+   "dir": "cc0_landscape",
+   "name": "Isometric Landscape (Kenney, CC0)",
+   "license": "CC0 1.0",
+   "source": "https://opengameart.org/content/isometric-landscape",
+   "pngs": 130
+  },
+  {
+   "dir": "cc0_plants",
+   "name": "Isometric Plants Pack (CC0)",
+   "license": "CC0 1.0",
+   "source": "https://opengameart.org/content/free-isometric-plants-pack",
+   "pngs": 94
+  }
+ ],
+ "tiles": {
+  "alley": {
+   "src_tiles": 32,
+   "atlas": [
+    320,
+    120
+   ],
+   "png": "tiles_alley.png"
+  },
+  "study": {
+   "src_tiles": 32,
+   "atlas": [
+    320,
+    120
+   ],
+   "png": "tiles_study.png"
+  },
+  "forest": {
+   "src_tiles": 32,
+   "atlas": [
+    320,
+    120
+   ],
+   "png": "tiles_forest.png"
+  },
+  "castle": {
+   "src_tiles": 32,
+   "atlas": [
+    320,
+    120
+   ],
+   "png": "tiles_castle.png"
+  },
+  "dock": {
+   "src_tiles": 32,
+   "atlas": [
+    320,
+    120
+   ],
+   "png": "tiles_dock.png"
+  }
+ },
+ "actors": {
+  "detective": {
+   "png": "actor_detective.png",
+   "sheet": [
+    160,
+    432
+   ],
+   "dirs": [
+    "N",
+    "NE",
+    "E",
+    "SE",
+    "S",
+    "SW",
+    "W",
+    "NW"
+   ],
+   "frames": 4
+  },
+  "shadow_figure": {
+   "png": "actor_shadow_figure.png",
+   "sheet": [
+    160,
+    432
+   ],
+   "dirs": [
+    "N",
+    "NE",
+    "E",
+    "SE",
+    "S",
+    "SW",
+    "W",
+    "NW"
+   ],
+   "frames": 4
+  },
+  "scientist": {
+   "png": "actor_scientist.png",
+   "sheet": [
+    160,
+    432
+   ],
+   "dirs": [
+    "N",
+    "NE",
+    "E",
+    "SE",
+    "S",
+    "SW",
+    "W",
+    "NW"
+   ],
+   "frames": 4
+  },
+  "soldier": {
+   "png": "actor_soldier.png",
+   "sheet": [
+    160,
+    432
+   ],
+   "dirs": [
+    "N",
+    "NE",
+    "E",
+    "SE",
+    "S",
+    "SW",
+    "W",
+    "NW"
+   ],
+   "frames": 4
+  },
+  "king": {
+   "png": "actor_king.png",
+   "sheet": [
+    160,
+    432
+   ],
+   "dirs": [
+    "N",
+    "NE",
+    "E",
+    "SE",
+    "S",
+    "SW",
+    "W",
+    "NW"
+   ],
+   "frames": 4
+  },
+  "civilian": {
+   "png": "actor_civilian.png",
+   "sheet": [
+    160,
+    432
+   ],
+   "dirs": [
+    "N",
+    "NE",
+    "E",
+    "SE",
+    "S",
+    "SW",
+    "W",
+    "NW"
+   ],
+   "frames": 4
+  }
+ },
+ "creatures": {
+  "anglerfish": {
+   "png": "creature_anglerfish.png",
+   "frame": [
+    64,
+    44
+   ],
+   "frames": 4
+  },
+  "fish": {
+   "png": "creature_fish.png",
+   "frame": [
+    20,
+    12
+   ],
+   "frames": 4
+  },
+  "shark": {
+   "png": "creature_shark.png",
+   "frame": [
+    44,
+    24
+   ],
+   "frames": 4
+  },
+  "whale": {
+   "png": "creature_whale.png",
+   "frame": [
+    72,
+    36
+   ],
+   "frames": 4
+  },
+  "jellyfish": {
+   "png": "creature_jellyfish.png",
+   "frame": [
+    28,
+    36
+   ],
+   "frames": 4
+  },
+  "octopus": {
+   "png": "creature_octopus.png",
+   "frame": [
+    40,
+    36
+   ],
+   "frames": 4
+  },
+  "turtle": {
+   "png": "creature_turtle.png",
+   "frame": [
+    36,
+    24
+   ],
+   "frames": 4
+  },
+  "submarine": {
+   "png": "creature_submarine.png",
+   "frame": [
+    56,
+    28
+   ],
+   "frames": 4
+  },
+  "rocket": {
+   "png": "creature_rocket.png",
+   "frame": [
+    32,
+    52
+   ],
+   "frames": 4
+  },
+  "satellite": {
+   "png": "creature_satellite.png",
+   "frame": [
+    40,
+    28
+   ],
+   "frames": 4
+  },
+  "star": {
+   "png": "creature_star.png",
+   "frame": [
+    16,
+    16
+   ],
+   "frames": 4
+  },
+  "comet": {
+   "png": "creature_comet.png",
+   "frame": [
+    28,
+    18
+   ],
+   "frames": 4
+  },
+  "quasar": {
+   "png": "creature_quasar.png",
+   "frame": [
+    64,
+    64
+   ],
+   "frames": 4
+  },
+  "black_hole": {
+   "png": "creature_black_hole.png",
+   "frame": [
+    64,
+    64
+   ],
+   "frames": 4
+  },
+  "planet": {
+   "png": "creature_planet.png",
+   "frame": [
+    48,
+    48
+   ],
+   "frames": 4
+  }
+ },
+ "png_count": 1288
+}
