@@ -1,13 +1,14 @@
 # Slop Engine 2
 
-Local, end-to-end **strict Bubblegum-16 pixel-art Shorts** pipeline. Give it a topic and it
-writes the script, narrates it, paints one locked-style pixel frame per spoken sentence, and
-renders a **1080×1920 @ 60 fps** vertical MP4 whose scene cuts land on the narrator's exact
-words.
+Local, end-to-end **cinematic pixel-art Shorts** pipeline. Give it a topic and it writes the
+script, narrates it, paints one locked-style pixel frame per spoken sentence, and renders a
+**1080×1920 @ 60 fps** vertical MP4 whose scene cuts land on the narrator's exact words.
 
-No stock photos, no scraped images, no photo fallback — every frame is AI pixel art quantized
-to the 16-colour Aseprite **Bubblegum 16** palette on a **108×192** logical grid (10×10 px
-cells, upscaled to 1080×1920).
+No stock photos, no scraped images, no photo fallback — every frame is AI pixel art in a
+**Dead Cells / Blasphemous** direction (realistic proportions, chiaroscuro rim light,
+hue-shifted shading), downsampled with LANCZOS to a **216×384** logical grid and quantized
+to **48 adaptive colours with dithering off**, then nearest-upscaled ×5 to 1080×1920 so
+shading stays in crisp cel-shaded clusters instead of Floyd–Steinberg noise.
 
 Built with FastAPI + a single-page Alpine/Tailwind studio UI, DeepSeek for text, edge-tts for
 voice, FFmpeg for the render.
@@ -22,9 +23,10 @@ topic ──► DeepSeek script (facts-grounded, anti-clanker wash)
       ──► literal per-sentence beats (one filmable frame per spoken sentence)
       ──► edge-tts voice  +  WordBoundary timestamps (absolute, ms-precise)
       ──► beat durations solved so each xfade ENDS on that sentence's first word
-      ──► art: Cloudflare flux-1-schnell  →  Retro-Diffusion rd-flow-64  (nothing else)
-      ──► Bubblegum-16 quantize → 108×192 grid → 1080×1920 nearest-neighbour
-      ──► FFmpeg: h264 yuv420p tv-range, 60 fps, AAC narration, captions, music
+      ──► art: Cloudflare flux-1-schnell  →  Retro-Diffusion rd-flow-64  (Dead Cells style)
+      ──► LANCZOS 216×384 → 48-colour adaptive, no dither → 1080×1920 nearest ×5
+      ──► FFmpeg: calm camera (≤1.06× push / 1.04× pan), dissolve|smoothleft|fadeblack,
+          h264 yuv420p tv-range, 60 fps, AAC narration, captions, music
 ```
 
 **Cut timing.** With an xfade overlap of `XFADE_DUR`, the transition into beat *i* runs
@@ -40,10 +42,16 @@ the stamps are used verbatim (never rebased).
 ## Features
 
 - 2-pass director with a locked cast/environment bible so every frame looks like the same world.
-- Bubblegum-16 palette lock: palette cycles are pre-dithered for Floyd–Steinberg, so
-  off-palette or black pixels are impossible by construction.
+- Dead Cells-style art direction baked into every provider prompt: realistic human proportions,
+  dramatic chiaroscuro rim lighting, hue-shifted shading, atmospheric darkness — no chibi, no
+  cartoon, no blurry gradients.
+- Crisp pixel clusters: 216×384 LANCZOS downsample → adaptive 48-colour quantize with dithering
+  **off** → 1080×1920 nearest upscale (5×5 cells), so anatomy and shading survive.
+- Calm, modern camera language: 1.04–1.06× slow push-ins/pull-outs, 1.04× pans, and a 2px
+  micro-tremor capped at 0.25 s instead of hard shake. No speed lines, no punch-ins.
+- Transitions restricted to `dissolve`, `smoothleft`, `fadeblack`.
 - WordBoundary-exact cut points (verified to 0.000 s drift against real edge-tts output).
-- Sprite/cast library with 64×64 pixel sprites and regenerated scene GIF previews.
+- Sprite/cast storyboard library (procedural 64×64, Bubblegum-16) with regenerated scene GIF previews.
 - AI editor: natural-language edits ("bigger captions", "quieter music", "restyle captions")
   are applied and the video is re-rendered.
 - Voice picking, caption styling, music/ambience mixing, per-project state in `projects/`.
@@ -147,7 +155,7 @@ Beat-timing, palette and sync validators (no server required):
 
 ```bash
 python tests/check_beat_timing.py   # replays compile_timeline geometry for a 3-beat script
-python tests/check_grid.py          # 1080x1920, 10x10 cells, zero off-palette pixels
+python tests/check_grid.py          # 1080x1920, 5x5 cells, <=48 colours, no dither noise
 python tests/check_tts_sync.py      # real edge-tts WordBoundary -> cut drift (0.000s, needs network)
 ```
 
@@ -155,7 +163,7 @@ python tests/check_tts_sync.py      # real edge-tts WordBoundary -> cut drift (0
 
 ```
 server.py            FastAPI app: projects, script, concept art, beats, render, AI edit
-pixel_engine.py      Bubblegum-16 palette, 108x192 grid, sprite/scene painters, art providers
+pixel_engine.py      Dead Cells style prompts, 216x384/48-colour art grid, sprite/scene painters
 media_engine.py      FFmpeg timeline: xfade clips, captions, voice, music -> final.mp4
 tts_engine.py        edge-tts synthesis + WordBoundary capture (gTTS fallback)
 human_wash.py        anti-clanker script rules and rhythm checks
@@ -172,4 +180,6 @@ tests/               beat-timing, palette-lock and WordBoundary-sync validators
 - `rd-flow-64` is a public Hugging Face Space; first call can be slow or queue. Raise
   `PIXEL_ART_HTTP_TIMEOUT` / `PIXEL_ART_GRADIO_TIMEOUT` if you are on a slow link.
 - Renders live in `projects/` and are never committed (they run to hundreds of MB).
-- The palette is Aseprite's [Bubblegum 16](https://lospec.com/palette-list/bubblegum-16).
+- Procedural storyboard sprites (previews only) still use Aseprite's
+  [Bubblegum 16](https://lospec.com/palette-list/bubblegum-16); the AI frames that reach
+  `final.mp4` use the 48-colour adaptive Dead Cells-style palette.

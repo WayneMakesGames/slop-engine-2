@@ -1,9 +1,9 @@
-"""Timeline audio/video assembly for 100% procedural Bubblegum-16 Pixel Art.
+"""Timeline audio/video assembly for the AI pixel-art (Dead Cells style) pipeline.
 
-Deliberately contains ZERO network calls and ZERO image scraping: every visual is drawn
-locally by `pixel_engine.py` (commercial-safe for YouTube), and the only audio inputs are
-the edge-tts/gTTS voiceover, a locally synthesized ambient bed and a locally synthesized
-whoosh. `compile_timeline()` stitches those into the deliverable.
+Deliberately contains ZERO network calls and ZERO image scraping: every visual is painted
+by `pixel_engine.py` from the locked concept bible (commercial-safe for YouTube), and the
+only audio inputs are the edge-tts/gTTS voiceover, a locally synthesized ambient bed and a
+locally synthesized whoosh. `compile_timeline()` stitches those into the deliverable.
 """
 import os
 import subprocess
@@ -83,8 +83,9 @@ def ensure_whoosh_sfx(base_dir: str = ".") -> str:
     return ""
 
 
-# xfade transitions + overlap used by the pixel pipeline (short, snappy Shorts pacing)
-XFADE_TRANSITIONS = ("dissolve", "smoothleft", "fadeblack", "wipeleft", "slidedown", "fade")
+# Calm xfade vocabulary: only the three cleanest transitions ship. Hard wipes and slides
+# read as cheap "video template" energy, so stored projects are normalized onto these.
+XFADE_TRANSITIONS = ("dissolve", "smoothleft", "fadeblack")
 XFADE_DUR = 0.22
 
 
@@ -127,7 +128,7 @@ def compile_timeline(project: dict, out_path: str, base_dir: str = ".",
             inputs += ["-i", src]
             filters.append(
                 f"[{idx}:v]scale=2160:3840:force_original_aspect_ratio=increase,crop=2160:3840,"
-                f"zoompan=z='min(zoom+0.0008,1.12)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=60,"
+                f"zoompan=z='min(zoom+0.0003,1.04)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=60,"
                 f"trim=duration={dur:.3f},setsar=1,scale=in_range=auto:out_range=tv,format=yuv420p,setpts=PTS-STARTPTS[v{idx}]"
             )
         else:
@@ -160,8 +161,8 @@ def compile_timeline(project: dict, out_path: str, base_dir: str = ".",
     # Color grade + optional burn-in captions
     t1 = tracks.get("t1_captions", {})
     subs_src = resolve_path(t1.get("src", ""))
-    # Pixel art is already palette-locked: a flat grade (no vignette/saturation push) keeps
-    # ~100% of decoded pixels on the Bubblegum-16 palette.
+    # Art is already cel-shaded on a 48-colour adaptive palette: a flat grade (no vignette
+    # or saturation push) keeps every cluster exactly as painted.
     grade = f"[{last}]eq=contrast=1.02:saturation=1.0"
     if t1.get("enabled", True) and subs_src and os.path.exists(subs_src):
         subs_esc = os.path.abspath(subs_src).replace("\\", "/").replace(":", "\\:")

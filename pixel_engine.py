@@ -17,10 +17,22 @@ NATIVE_H = 480
 OUT_W = 1080
 OUT_H = 1920
 SPRITE_SIZE = 64
-# Crisp pixel grid: every 9:16 scene is drawn on 108x192 cells and every sprite on
-# 64x64 cells, then nearest-upscaled x10 to the 1080x1920 deliverable.
-PIXEL_GRID_W = 108
-PIXEL_GRID_H = 192
+# Dead Cells-style art grid: AI frames are downsampled to 216x384 (a human character
+# naturally reads ~64-80px tall there), quantized to 48 adaptive colours with dithering
+# OFF so shading lands in crisp cel-shaded clusters instead of noisy gradients, then
+# nearest-upscaled x5 to the 1080x1920 deliverable.
+ART_GRID_W = 216
+ART_GRID_H = 384
+ART_SCALE = 5
+ART_COLORS = 48
+
+# The one art direction every provider prompt carries. Hand-pixeled realism, not chibi:
+# anatomical proportions, chiaroscuro rim light and hue-shifted shadow ramps.
+ART_STYLE = (
+    "Dead Cells and Blasphemous inspired pixel art, realistic human proportions, dramatic "
+    "chiaroscuro rim lighting, rich hue-shifted shading, atmospheric dark environment, crisp "
+    "hand-pixeled look, no chibi, no cartoon, no blurry gradients, no text"
+)
 
 _CAST_LOCK = threading.Lock()
 
@@ -98,22 +110,6 @@ BUBBLEGUM_PALETTE = {
 PALETTES = {
     "Bubblegum 16": dict(BUBBLEGUM_PALETTE),
 }
-
-
-def bubblegum_palette_image() -> Image.Image:
-    """Pillow palette image with exactly the 16 Bubblegum colors.
-
-    `Image.quantize(palette=...)` always maps into a 256-entry table, so the 16 real
-    colors are cycled to fill all 256 slots. Unused slots are therefore still valid
-    Bubblegum colors (never black), which keeps 100% of painted pixels on-palette even
-    with Floyd-Steinberg dithering.
-    """
-    flat: list[int] = []
-    for hex_color in BUBBLEGUM_16:
-        flat.extend((int(hex_color[1:3], 16), int(hex_color[3:5], 16), int(hex_color[5:7], 16)))
-    pal = Image.new("P", (1, 1))
-    pal.putpalette((flat * (256 // len(BUBBLEGUM_16)))[:768])
-    return pal
 
 
 def snap_hex_to_bubblegum(hex_str: str, default: str = "#68aed4") -> str:
@@ -776,13 +772,9 @@ def render_scene_frame(
 
         canvas.alpha_composite(scaled, (px - scaled.width // 2, py - scaled.height))
 
-    # Particle FX (100% opaque Bubblegum-16 pixels)
-    if fx == "speed_lines":
-        for k in range(9):
-            ly = 65 + (k * 44 + frame_idx * 10) % 330
-            lx = (NATIVE_W - ((frame_idx * 24 + k * 64) % (NATIVE_W + 45)))
-            _rect(d, lx, ly, lx + 40, ly + 2, hex_to_rgba("#fafdff"))
-    elif fx == "rain":
+    # Particle FX (100% opaque pixels). Speed lines are gone: the frame sells motion
+    # through actor animation and composition, never screen-filling white streaks.
+    if fx == "rain":
         rain_col = hex_to_rgba("#68aed4")
         for k in range(22):
             rx = (k * 23 + frame_idx * 7) % NATIVE_W
@@ -791,18 +783,13 @@ def render_scene_frame(
     elif fx == "flash" and frame_idx % 12 < 2:
         _rect(d, 0, 0, NATIVE_W - 1, NATIVE_H - 1, hex_to_rgba("#fafdff"))
 
+    # One clean, slow 1.04x push-in. No hard-crop zooms and no full-frame shake.
     if camera == "zoom_in":
-        z = 1.0 + 0.14 * t
+        z = 1.0 + 0.04 * t
         cw, ch = int(NATIVE_W / z), int(NATIVE_H / z)
         x0 = (NATIVE_W - cw) // 2
         y0 = (NATIVE_H - ch) // 2
         canvas = canvas.crop((x0, y0, x0 + cw, y0 + ch)).resize((NATIVE_W, NATIVE_H), Image.NEAREST)
-    if camera == "impact_shake" or fx == "shake":
-        ox = ((frame_idx % 3) - 1) * 3
-        oy = (((frame_idx + 1) % 3) - 1) * 3
-        shaken = Image.new("RGBA", (NATIVE_W, NATIVE_H), hex_to_rgba("#16171a"))
-        shaken.paste(canvas, (ox, oy))
-        canvas = shaken
 
     return canvas.convert("RGB")
 
@@ -985,19 +972,20 @@ def render_scene_mp4(
 #
 # ZERO photo/stock scraping: every deliverable frame is painted by one of those
 # two models from the locked concept bible (character/environment visual DNA +
-# a fixed seed), then forced onto a literal Bubblegum-16 pixel grid:
-#   BILINEAR downsample to 108x192 (9:16 scene) or 64x64 (character sprite)
-#   -> Image.quantize(palette=BUBBLEGUM_16, dither=FLOYDSTEINBERG)
+# a fixed seed) in a Dead Cells / Blasphemous art direction, then forced onto a
+# crisp hand-pixeled grid:
+#   LANCZOS downsample to 216x384 (9:16 scene) or 64x64 (character sprite)
+#   -> adaptive 48-colour quantize with dithering OFF (clean cel-shaded clusters)
 #   -> NEAREST upscale back to 1080x1920.
 # --------------------------------------------------------------------------- #
 OUT_FPS = 60
 CAMERAS = ("zoom_in", "zoom_out", "pan_left", "shake", "pop")
 CAMERA_LABELS = {
-    "zoom_in": "Zoom in",
-    "zoom_out": "Zoom out",
-    "pan_left": "Pan left",
-    "shake": "Impact shake",
-    "pop": "Pop punch-in",
+    "zoom_in": "Slow push-in (1.06x)",
+    "zoom_out": "Slow pull-out (1.06x)",
+    "pan_left": "Slow pan left (1.04x)",
+    "shake": "Subtle 2px tremor",
+    "pop": "Gentle push-in (1.05x)",
 }
 
 CF_MODEL = "@cf/black-forest-labs/flux-1-schnell"
@@ -1010,10 +998,7 @@ HTTP_READ_TIMEOUT = float(os.getenv("PIXEL_ART_HTTP_TIMEOUT", "120"))
 GRADIO_TIMEOUT = float(os.getenv("PIXEL_ART_GRADIO_TIMEOUT", "120"))
 
 STYLE_SUFFIX = (
-    "detailed 16-bit pixel art, crisp chunky pixel grid, retro game cutscene aesthetic, "
-    "Bubblegum-16 palette of hot pink, magenta, gold, teal, deep navy and cream, "
-    "dramatic rim lighting, no blur, no text, no letters, no watermark, no UI, "
-    "vertical 9:16 composition"
+    f"{ART_STYLE}, vertical 9:16 composition, no letters, no watermark, no UI"
 )
 
 
@@ -1033,9 +1018,10 @@ def art_provider_status() -> dict:
         "cf_configured": cf_ready,
         "gradio_fallback": retro_ready,
         "default_provider": "cloudflare" if cf_ready else ("retro-diffusion" if retro_ready else ""),
-        "palette": "Bubblegum 16",
-        "pixel_grid": f"{PIXEL_GRID_W}x{PIXEL_GRID_H}",
+        "palette": f"adaptive {ART_COLORS} (Dead Cells style)",
+        "pixel_grid": f"{ART_GRID_W}x{ART_GRID_H}",
         "sprite_grid": f"{SPRITE_SIZE}x{SPRITE_SIZE}",
+        "art_style": ART_STYLE,
     }
 
 
@@ -1058,33 +1044,36 @@ def _fit_vertical(img: Image.Image, width: int, height: int, crop_bottom: int = 
 
 
 def _pixel_grid(img: Image.Image, crop_bottom: int = 0, sprite: bool = False) -> Image.Image:
-    """Force model output onto the literal Bubblegum-16 pixel grid.
+    """Downsample model output into crisp Dead Cells-style pixel clusters.
 
-    Scenes: BILINEAR downsample to 108x192 -> palette quantize (Floyd-Steinberg)
-    -> NEAREST x10 upscale to 1080x1920.
-    Sprites: square crop -> BILINEAR 64x64 -> palette quantize -> centred on a
-    108x192 palette canvas -> NEAREST upscale, so every character reference sits
-    on the same pixel lattice as the scenes and cells stay square (10x10 px).
+    Scenes: centre-crop to 9:16 -> LANCZOS to 216x384 (a human figure reads
+    ~64-80px tall) -> adaptive 48-colour quantize with dithering OFF (cel-shaded
+    clusters instead of Floyd-Steinberg noise) -> NEAREST x5 to 1080x1920.
+
+    Sprites: square crop -> LANCZOS 64x64 (rd-flow-64's native grid) -> the same
+    no-dither adaptive quantize -> centred on a 216x384 card -> NEAREST x5, so the
+    character reference sits on the same 5x5 lattice as the scenes.
     """
-    fitted = _fit_vertical(img, max(1, PIXEL_GRID_W * 5), max(1, PIXEL_GRID_H * 5),
+    fitted = _fit_vertical(img, max(1, ART_GRID_W * ART_SCALE), max(1, ART_GRID_H * ART_SCALE),
                            crop_bottom=crop_bottom)
     if sprite:
         side = min(fitted.size)
         left = (fitted.width - side) // 2
         top = (fitted.height - side) // 2
         fitted = fitted.crop((left, top, left + side, top + side))
-        small = fitted.resize((SPRITE_SIZE, SPRITE_SIZE), Image.Resampling.BILINEAR)
-    else:
-        small = fitted.resize((PIXEL_GRID_W, PIXEL_GRID_H), Image.Resampling.BILINEAR)
-    small = small.quantize(palette=bubblegum_palette_image(),
-                           dither=Image.Dither.FLOYDSTEINBERG).convert("RGB")
-    if sprite:
+        small = fitted.resize((SPRITE_SIZE, SPRITE_SIZE), Image.Resampling.LANCZOS)
+        small = small.quantize(colors=ART_COLORS, method=Image.Quantize.MEDIANCUT,
+                               dither=Image.Dither.NONE).convert("RGB")
         bg = BUBBLEGUM_PALETTE["sky_bot"]
-        canvas = Image.new("RGB", (PIXEL_GRID_W, PIXEL_GRID_H),
+        canvas = Image.new("RGB", (ART_GRID_W, ART_GRID_H),
                            (int(bg[1:3], 16), int(bg[3:5], 16), int(bg[5:7], 16)))
-        canvas.paste(small, ((PIXEL_GRID_W - SPRITE_SIZE) // 2,
-                             (PIXEL_GRID_H - SPRITE_SIZE) // 2))
+        sprite_card = small.resize((ART_GRID_W, ART_GRID_W), Image.Resampling.NEAREST)
+        canvas.paste(sprite_card, (0, (ART_GRID_H - ART_GRID_W) // 2))
         small = canvas
+    else:
+        small = fitted.resize((ART_GRID_W, ART_GRID_H), Image.Resampling.LANCZOS)
+        small = small.quantize(colors=ART_COLORS, method=Image.Quantize.MEDIANCUT,
+                               dither=Image.Dither.NONE).convert("RGB")
     return small.resize((OUT_W, OUT_H), Image.Resampling.NEAREST)
 
 
@@ -1226,15 +1215,16 @@ def _art_providers():
 def generate_pixel_art(prompt: str, seed: int, out_png: str,
                        width: int = 576, height: int = 1024,
                        prefer_local: bool = False, sprite: bool = False) -> dict:
-    """Paint one 1080x1920 Bubblegum-16 pixel-art frame from `prompt`.
+    """Paint one 1080x1920 Dead Cells-style pixel-art frame from `prompt`.
 
     Visual sources are exclusively Cloudflare Workers AI flux-1-schnell (needs
     CF_ACCOUNT_ID + CF_API_TOKEN) and the Retro-Diffusion/rd-flow-64 HF Space.
     There is no photo, stock, scraped or web-image fallback: if both models fail
-    this returns ok=False with the provider errors. `sprite=True` renders a 64x64
-    character sprite grid; otherwise a 108x192 9:16 scene grid. `prefer_local=True`
-    paints the deterministic offline draft frame (instant, no network) for draft
-    builds and CI.
+    this returns ok=False with the provider errors. Art is LANCZOS-downsampled to
+    a 216x384 scene grid (64x64 for `sprite=True`) and quantized to 48 adaptive
+    colours with dithering disabled, then nearest-upscaled to 1080x1920 so
+    shading stays in crisp cel-shaded clusters. `prefer_local=True` paints the
+    deterministic offline draft frame (instant, no network) for draft builds and CI.
     Returns {ok, path, provider, seed} or {ok: False, error}.
     """
     prompt = " ".join(str(prompt or "").split())
@@ -1278,7 +1268,12 @@ def generate_pixel_art(prompt: str, seed: int, out_png: str,
 
 
 def _camera_motion_filter(camera: str, frames: int, fast: bool = False) -> str:
-    """Deterministic Ken-Burns/impact camera over the painted 1080x1920 frame.
+    """Subtle Ken-Burns camera over the painted 1080x1920 frame.
+
+    Every move is deliberately restrained: a 1.04-1.06x slow push, a matching slow
+    pull-out, or a 1.04x pan. `shake` is no longer a full-frame shake - it is a 2px
+    micro-tremor that decays inside 0.25s on top of a clean push-in, so impacts read
+    as weight instead of a broken screen.
 
     `fast` (draft renders) runs the camera move on the half-size frame and doubles the result
     back up with a nearest scale: pixel art is blocky, so it looks the same for a quarter of
@@ -1290,23 +1285,25 @@ def _camera_motion_filter(camera: str, frames: int, fast: bool = False) -> str:
     cy = "ih/2-(ih/zoom/2)"
     camera = str(camera or "zoom_in").lower()
     if camera == "zoom_out":
-        z = f"max(1.20-{1.20 / frames:.6f}*on,1.0)"
+        z = f"max(1.06-{0.06 / frames:.6f}*on,1.0)"
         x, y = cx, cy
     elif camera == "pan_left":
-        z = "1.14"
+        z = "1.04"
         x = f"(iw-iw/zoom)*(1-on/{frames})"
         y = cy
     elif camera == "shake":
-        z = "1.12"
-        x = f"{cx}+18*sin(on*1.7)"
-        y = f"{cy}+12*cos(on*2.3)"
+        # 2px at 1080x1920 == 4px on the 2160x3840 zoompan canvas (1px on the half-size draft).
+        tremor_px = 1 if fast else 4
+        tremor_frames = max(1, min(frames, int(round(OUT_FPS * 0.25))))
+        z = f"min(1.01+{0.03 / frames:.6f}*on,1.04)"
+        x = f"{cx}+if(lt(on,{tremor_frames}),{tremor_px}*sin(on*2.4)*(1-on/{tremor_frames}),0)"
+        y = f"{cy}+if(lt(on,{tremor_frames}),{tremor_px}*cos(on*3.1)*(1-on/{tremor_frames}),0)"
     elif camera == "pop":
-        settle = max(4, min(14, frames // 8))
-        z = (f"if(lt(on,{settle}),1+{0.30 / settle:.6f}*on,"
-             f"max(1.0,1.30-0.02*(on-{settle})))")
+        # Retired punch-in: a gentle 1.05x push keeps old projects clean.
+        z = f"min(1+{0.05 / frames:.6f}*on,1.05)"
         x, y = cx, cy
     else:  # zoom_in
-        z = f"min(1+{0.20 / frames:.6f}*on,1.20)"
+        z = f"min(1+{0.06 / frames:.6f}*on,1.06)"
         x, y = cx, cy
     if fast:
         # Pixel art survives a nearest 2x upscale untouched, so a draft camera move can run

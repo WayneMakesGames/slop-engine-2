@@ -333,7 +333,9 @@ def _restage(lines: list[dict], styled: list[dict]) -> list[dict]:
     return out
 
 
-BEAT_PROMPT = """You are a viral Shorts director choreographing a literal 16-bit pixel-art video.
+BEAT_PROMPT = """You are a Shorts director storyboarding a dark, cinematic pixel-art video
+(Dead Cells / Blasphemous look: realistic proportions, chiaroscuro rim light, crisp hand-pixeled
+frames - never chibi or cartoon).
 PASS 2: reread the spoken script below together with the LOCKED concept bible (already painted).
 Split the script into narration beats. A beat is EXACTLY ONE sentence (or one clause) copied
 verbatim from the script, in order: joining every narration_line with a space must reproduce the
@@ -370,8 +372,9 @@ For every beat choose:
 - transition: one of {transitions}   (how this beat hands off to the next; last beat ignored)
 
 Stage every sentence literally on screen and vary the shots so consecutive beats never look
-identical. Use "shake" on impacts, "pop" on reveals, "pan_left"/"zoom_out" to widen on
-establishing lines.
+identical. Keep the camera calm: slow push-ins, slow pull-outs and slow pans only, and reserve
+"shake" for a single genuine impact beat. The art carries the drama - no speed lines, no
+punch-ins, no stacked effects.
 
 Script:
 \"\"\"{script}\"\"\"
@@ -456,9 +459,13 @@ def _plan_beats(script: str, raw_beats=None, concept=None) -> list[dict]:
     return cleaned
 
 
-CONCEPT_PROMPT = """You are the art director of a 16-bit pixel-art Shorts channel.
-Read the ENTIRE spoken script once and design the persistent cast and world so every shot
-of the video looks like the same production.
+CONCEPT_PROMPT = """You are the art director of a dark, cinematic pixel-art Shorts channel
+(Dead Cells / Blasphemous look). Read the ENTIRE spoken script once and design the persistent
+cast and world so every shot of the video looks like the same production.
+
+Art direction for every visual_dna: realistic human proportions, dramatic chiaroscuro rim
+lighting, rich hue-shifted shading, atmospheric dark environments, crisp hand-pixeled look.
+No chibi, no cartoon proportions, no flat pastel palette.
 
 Title: {title}
 Niche: {niche}
@@ -517,9 +524,9 @@ def _heuristic_concept(project: dict, script: str) -> dict:
     return {
         "characters": [{
             "id": "char_1", "name": "the narrator",
-            "visual_dna": ("a sharp-eyed narrator in their late twenties wearing a hooded "
-                           "teal jacket over a cream shirt, short dark hair, expressive "
-                           "face, 1px dark outline, hot-pink rim light"),
+            "visual_dna": ("a sharp-eyed narrator in their late twenties wearing a weathered "
+                           "hooded teal coat over a cream shirt, short dark hair, haggard "
+                           "expressive face, chiaroscuro rim light, realistic proportions"),
             "seed": 1001,
         }],
         "environments": [{"id": "env_1", "name": env_name, "visual_dna": env_dna, "seed": 2001}],
@@ -640,6 +647,7 @@ def _concept_prompt(character: dict | None, environment: dict | None, scene: str
     if extra:
         parts.append(extra)
     parts.append("One cinematic 9:16 frame, character fully visible, no lettering.")
+    parts.append(pixel_engine.ART_STYLE + ".")
     return " ".join(parts)
 
 
@@ -968,7 +976,8 @@ def api_create_project(req: NewProjectReq):
         "style_bible": {
             "seed": random.randint(10000, 99999),
             "character_anchor": "",
-            "visual_anchor": "16-bit Bubblegum-16 pixel art, crisp 1px outlines, 9:16 vertical",
+            "visual_anchor": "Dead Cells / Blasphemous pixel art, realistic proportions, "
+                             "chiaroscuro rim lighting, crisp hand-pixeled look, 9:16 vertical",
         },
         "sprite_bible": {
             "palette": dict(pixel_engine.BUBBLEGUM_PALETTE),
@@ -1055,7 +1064,8 @@ VERIFIED REAL-WORLD FACTS (You MUST ground claims in these facts; zero sci-fi or
 {human_wash.HUMAN_SCRIPT_RULES}
 
 Write a captivating 120-145 word spoken Shorts story (~45-55 seconds), told as 8-12
-one-sentence narration beats. Keep every sentence filmable as a single pixel-art frame:
+one-sentence narration beats. Keep every sentence filmable as a single dark, cinematic
+Dead Cells-style pixel-art frame (realistic human proportions, chiaroscuro rim light):
 concrete places, visible actions, real objects.
 
 Return ONLY valid JSON:
@@ -1065,7 +1075,8 @@ Return ONLY valid JSON:
   "style_bible": {{
     "seed": {project['style_bible'].get('seed', 42424)},
     "character_anchor": "consistent recurring subject/era visual description",
-    "visual_anchor": "consistent 16-bit pixel-art palette, crisp pixel grid, 9:16 vertical"
+    "visual_anchor": "Dead Cells-style cinematic pixel art, realistic proportions, "
+                     "chiaroscuro rim lighting, crisp hand-pixeled look, 9:16 vertical"
   }},
   "scenes": [
     {{"narration_line": "exact sentence(s) from script", "visual_prompt": "concrete visual scene matching this line", "is_hero": true}}
@@ -1191,12 +1202,16 @@ async def _generate_cast_locked(pid: str, req: BuildMediaReq):
         for sid, sp in cast_lib.items()
     ]
 
-    choreo_prompt = f"""You are a 50-year veteran 16-bit pixel artist and storyboard director.
+    choreo_prompt = f"""You are a storyboard director for a dark, cinematic pixel-art Shorts channel
+(Dead Cells / Blasphemous look: realistic human proportions, dramatic chiaroscuro rim lighting,
+atmospheric dark environments, crisp hand-pixeled sprites - never chibi, never cartoon).
 Split this EXACT narration script verbatim into 6 to 8 scenes (do NOT alter or drop a single word).
-STRICT PALETTE LOCK: Every color in sprites, sky_hex, and ground_hex MUST come from the exact Aseprite Bubblegum 16 palette:
+STRICT PALETTE LOCK for the procedural 64x64 sprites: every color in sprites, sky_hex, and
+ground_hex MUST come from the exact Aseprite Bubblegum 16 palette:
 {json.dumps(pixel_engine.BUBBLEGUM_16)}
 (Use "#16171a" for outlines and "#fafdff" for highlights/eyes.)
 Reuse any matching characters from Saved Cast Library by keeping their exact sprite_id, or design new readable 64x64 sprites for a 270x480 scene canvas.
+Direct the camera calmly: slow push-ins, slow pans and holds only. No speed lines, no shake, no punch-ins.
 
 Saved Cast Library:
 {json.dumps(saved_cast_summary)}
@@ -1225,8 +1240,8 @@ Return ONLY valid JSON:
       "actors": [
         {{"sprite_id": "matching_id", "anim": "idle|run|jolt|drive|talk|duck|fall", "x_start": 0.25, "x_end": 0.65, "y": 0.72, "scale": 2, "flip": false}}
       ],
-      "fx": "speed_lines|rain|dust|flash|shake|none",
-      "camera": "static|pan_left|zoom_in|impact_shake"
+      "fx": "rain|dust|flash|none",
+      "camera": "static|pan_left|zoom_in"
     }}
   ]
 }}"""
@@ -1627,7 +1642,7 @@ async def _build_media_locked(pid: str, req: BuildMediaReq):
     project["visual_mode"] = "pixel"
 
     save_project(project)
-    set_progress(pid, 5, "Pixel mode: planning narration-synced Bubblegum-16 beats...")
+    set_progress(pid, 5, "Pixel mode: planning narration-synced beats (Dead Cells style)...")
     # Already inside render_lock(pid): call the unlocked implementation, not the wrapper.
     # Beats (not the optional cast storyboard) drive V1, so build_media needs no GIF pass.
     return await _render_pixel_video_locked(

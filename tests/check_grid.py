@@ -1,8 +1,11 @@
-"""Strict palette/grid check: 1080x1920, uniform 10x10 cells, zero off-palette pixels.
+"""Strict art-grid check: 1080x1920, uniform 5x5 cells, <=48 adaptive colours, no dither noise.
 
 Runs fully offline by painting with the deterministic local draft renderer, then
-verifies every pixel belongs to Aseprite Bubblegum 16 and that the image is exactly
-a 108x192 logical grid upscaled with nearest-neighbour.
+verifies the Dead Cells-style post-process:
+  * exactly 216x384 logical pixels upscaled with nearest-neighbour (5x5 cells), and
+  * at most ART_COLORS adaptive colours (sprite cards add one flat backdrop),
+    which is only possible with dithering disabled - Floyd-Steinberg noise would
+    explode the colour count and destroy the cel-shaded clusters.
 """
 import os
 import sys
@@ -24,8 +27,6 @@ sprite = pe.generate_pixel_art("isaac newton portrait", "9", sprite_path, prefer
 print(scene)
 print(sprite)
 
-allowed = {(int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)) for h in pe.BUBBLEGUM_16}
-
 
 def _pixels(img: Image.Image) -> list:
     """Pillow >= 11 exposes get_flattened_data(); older versions only getdata()."""
@@ -34,22 +35,24 @@ def _pixels(img: Image.Image) -> list:
 
 
 failures = []
-for path in (scene_path, sprite_path):
+expected_size = (pe.ART_GRID_W * pe.ART_SCALE, pe.ART_GRID_H * pe.ART_SCALE)
+for path, color_budget in ((scene_path, pe.ART_COLORS), (sprite_path, pe.ART_COLORS + 1)):
     im = Image.open(path).convert("RGB")
-    if im.size != (pe.PIXEL_GRID_W * 10, pe.PIXEL_GRID_H * 10):
-        failures.append(f"{path} size {im.size}")
+    if im.size != expected_size:
+        failures.append(f"{path} size {im.size}, expected {expected_size}")
     colors = {color for _count, color in im.getcolors(maxcolors=1 << 24)}
-    off_palette = colors - allowed
-    cells = im.resize((pe.PIXEL_GRID_W, pe.PIXEL_GRID_H), Image.Resampling.NEAREST)
-    rebuilt = cells.resize((im.size[0], im.size[1]), Image.Resampling.NEAREST)
+    cells = im.resize((pe.ART_GRID_W, pe.ART_GRID_H), Image.Resampling.NEAREST)
+    rebuilt = cells.resize(im.size, Image.Resampling.NEAREST)
     uniform = _pixels(im) == _pixels(rebuilt)
     print(os.path.basename(path), im.size, "colors", len(colors),
-          "off-palette", len(off_palette), "10x10 cells", uniform)
-    if off_palette:
-        failures.append(f"{path} off-palette {sorted(off_palette)[:4]}")
+          f"(budget {color_budget})", f"{pe.ART_SCALE}x{pe.ART_SCALE} cells", uniform)
+    if len(colors) > color_budget:
+        failures.append(f"{path} has {len(colors)} colours (budget {color_budget}) - dithering is on")
     if not uniform:
-        failures.append(f"{path} is not a uniform 10x10 grid upscale")
+        failures.append(f"{path} is not a uniform {pe.ART_SCALE}x{pe.ART_SCALE} grid upscale")
 print("outputs:", OUT_DIR)
 if failures:
     raise SystemExit(f"FAILED: {failures}")
-print("PASS: strict Bubblegum-16 palette on a 108x192 grid at 1080x1920")
+print(f"PASS: crisp {pe.ART_GRID_W}x{pe.ART_GRID_H} grid, <= {pe.ART_COLORS} adaptive colours, "
+      f"no dither noise, 1080x1920 nearest upscale")
+
