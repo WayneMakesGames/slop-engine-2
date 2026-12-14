@@ -143,12 +143,12 @@ AI edit + re-render, download. Useful env flags:
 | `E2E_KEEP_PROJECT=1` | off | keep the generated project folder |
 | `E2E_BASE` | `http://127.0.0.1:8000` | server under test |
 
-Beat-timing and grid validators:
+Beat-timing, palette and sync validators (no server required):
 
 ```bash
-python _tmp_check_beat_timing.py   # replays compile_timeline geometry for a 3-beat script
-python _tmp_check_tts_sync.py      # real edge-tts WordBoundary -> cut drift (expects 0.000s)
-python _tmp_check_grid.py          # 1080x1920, 10x10 cells, zero off-palette pixels
+python tests/check_beat_timing.py   # replays compile_timeline geometry for a 3-beat script
+python tests/check_grid.py          # 1080x1920, 10x10 cells, zero off-palette pixels
+python tests/check_tts_sync.py      # real edge-tts WordBoundary -> cut drift (0.000s, needs network)
 ```
 
 ## Layout
@@ -164,6 +164,7 @@ static/index.html    single-page studio UI (Alpine + Tailwind CDN)
 shared/              ambient/whoosh audio, mascot art, cast library (runtime)
 projects/            per-project outputs (git-ignored)
 test_e2e.py          9-check end-to-end test
+tests/               beat-timing, palette-lock and WordBoundary-sync validators
 ```
 
 ## Notes
