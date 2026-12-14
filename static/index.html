@@ -1,0 +1,1238 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Video Studio V4.0</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.3/dist/cdn.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+      background: radial-gradient(circle at 18% 12%, rgba(99, 102, 241, 0.14), transparent 42%),
+                  radial-gradient(circle at 82% 18%, rgba(6, 182, 212, 0.10), transparent 38%),
+                  #07090f;
+      color: #f1f5f9;
+    }
+    .mono { font-family: 'JetBrains Mono', monospace; }
+    .glass { background: rgba(17, 22, 36, 0.78); backdrop-filter: blur(14px); border: 1px solid rgba(255,255,255,0.08); }
+    .btn-grad { background: linear-gradient(135deg, #6366f1, #06b6d4); }
+    .btn-grad:hover { filter: brightness(1.1); }
+    .pixelated { image-rendering: pixelated; image-rendering: crisp-edges; }
+    .pixel-grid {
+      background-color: #0e1422;
+      background-image:
+        linear-gradient(45deg, rgba(255,255,255,0.03) 25%, transparent 25%),
+        linear-gradient(-45deg, rgba(255,255,255,0.03) 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, rgba(255,255,255,0.03) 75%),
+        linear-gradient(-45deg, transparent 75%, rgba(255,255,255,0.03) 75%);
+      background-size: 16px 16px;
+      background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+    }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-thumb { background: #29334d; border-radius: 99px; }
+  </style>
+</head>
+<body class="min-h-screen text-slate-100 antialiased" x-data="studioApp()" x-init="init()" @keydown.window.space="handleSpace($event)">
+
+  <!-- Toast Banner -->
+  <div x-show="toast.show" x-transition class="fixed top-4 right-4 z-50 max-w-md px-4 py-3 rounded-xl shadow-2xl border text-sm font-medium flex items-center gap-3"
+       :class="toast.type === 'error' ? 'bg-red-950/90 border-red-500/40 text-red-200' : 'bg-emerald-950/90 border-emerald-500/40 text-emerald-200'">
+    <span x-text="toast.msg"></span>
+    <button @click="toast.show = false" class="ml-auto opacity-70 hover:opacity-100">✕</button>
+  </div>
+
+  <!-- Loading Overlay -->
+  <div x-show="loading" class="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="glass rounded-2xl p-6 max-w-md w-full space-y-3 shadow-2xl">
+      <div class="flex items-center justify-between gap-3">
+        <p class="text-sm font-medium text-slate-200 truncate" x-text="loadingMsg"></p>
+        <span class="text-xs font-semibold text-cyan-300 mono shrink-0" x-text="progressPct + '%'"></span>
+      </div>
+      <div class="h-2.5 w-full rounded-full bg-slate-800 overflow-hidden">
+        <div class="h-full btn-grad transition-all duration-300" :style="'width:' + progressPct + '%'"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= SCREEN 1: HOME LAUNCHER ================= -->
+  <div x-show="screen === 'home'" class="min-h-screen flex flex-col">
+    <header class="px-6 py-4 flex items-center justify-between border-b border-white/5">
+      <div class="flex items-center gap-3">
+        <div class="w-8 h-8 rounded-lg btn-grad flex items-center justify-center font-bold text-white">V4</div>
+        <span class="font-semibold tracking-tight text-lg">AI Video Studio</span>
+        <span class="text-xs px-2 py-0.5 rounded-full mono" :class="apiKeySet ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'"
+              x-text="apiKeySet ? 'DeepSeek Connected' : 'API Key Needed'"></span>
+      </div>
+      <div class="flex items-center gap-2">
+        <button @click="showTrends = true" class="px-3 py-1.5 rounded-lg glass text-xs font-medium hover:border-cyan-400/40">🔍 Trend Ideas</button>
+        <button @click="showSettings = true" class="px-3 py-1.5 rounded-lg glass text-xs font-medium hover:border-indigo-400/40">⚙️ Settings</button>
+        <button @click="toggleFullscreen()" class="px-3 py-1.5 rounded-lg glass text-xs font-medium hover:border-cyan-400/40" title="Maximize">⛶ Maximize</button>
+      </div>
+    </header>
+
+    <main class="max-w-5xl w-full mx-auto px-6 py-10 space-y-10">
+      <!-- Hero New Project Card -->
+      <div class="glass rounded-2xl p-7 flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
+        <div class="space-y-2">
+          <h1 class="text-2xl font-bold tracking-tight">Create your next Short</h1>
+          <p class="text-sm text-slate-400">Fact-grounded scripts, human voices, and 1080p60 Shotcut timeline editing.</p>
+          <div class="flex flex-wrap items-center gap-2 pt-2">
+            <select x-model="selectedNiche" class="bg-slate-900/90 border border-white/10 rounded-lg px-3 py-2 text-sm">
+              <template x-for="n in niches" :key="n">
+                <option :value="n" x-text="n"></option>
+              </template>
+            </select>
+            <input x-model="newNicheInput" @keydown.enter="addNiche()" placeholder="+ Add custom niche"
+                   class="bg-slate-900/70 border border-white/10 rounded-lg px-3 py-2 text-sm w-44 focus:outline-none focus:border-cyan-400" />
+            <button @click="addNiche()" x-show="newNicheInput.trim()" class="px-3 py-2 rounded-lg bg-slate-800 text-xs font-medium hover:bg-slate-700">Save</button>
+          </div>
+        </div>
+        <button @click="createProject()" class="btn-grad px-6 py-3.5 rounded-xl font-semibold text-sm text-white shadow-lg shadow-indigo-500/20 whitespace-nowrap">
+          + New Video Project
+        </button>
+      </div>
+
+      <!-- Recent Projects -->
+      <section class="space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-400">Recent Projects</h2>
+          <span class="text-xs text-slate-500 mono" x-text="projects.length + ' saved'"></span>
+        </div>
+        <div x-show="projects.length === 0" class="glass rounded-2xl p-10 text-center text-sm text-slate-400">
+          No projects yet. Click <strong>+ New Video Project</strong> to start.
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          <template x-for="p in projects" :key="p.id">
+            <div class="glass rounded-xl p-4 flex flex-col justify-between gap-4 hover:border-white/20 transition">
+              <div class="space-y-1.5">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-[11px] px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 truncate" x-text="p.niche"></span>
+                  <span class="text-[11px] px-2 py-0.5 rounded-full mono"
+                        :class="p.status === 'rendered' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-700/60 text-slate-300'"
+                        x-text="p.status"></span>
+                </div>
+                <h3 class="font-semibold text-sm line-clamp-2" x-text="p.title || 'Untitled Project'"></h3>
+                <p class="text-xs text-slate-500 mono" x-text="(p.updated_at || '').replace('T', ' ')"></p>
+              </div>
+              <div class="flex items-center gap-2 pt-2 border-t border-white/5">
+                <button @click="openProject(p.id)" class="flex-1 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium">
+                  Open
+                </button>
+                <a x-show="p.status === 'rendered'" :href="'/api/projects/' + p.id + '/download'"
+                   class="px-3 py-1.5 rounded-lg btn-grad text-xs font-semibold text-white">⬇ MP4</a>
+              </div>
+            </div>
+          </template>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ================= SCREEN 2: SCRIPT REVIEW GATE ================= -->
+  <template x-if="screen === 'script' && activeProject && activeProject.id">
+    <div class="min-h-screen flex flex-col">
+    <header class="px-6 py-3.5 flex items-center justify-between border-b border-white/5 glass">
+      <div class="flex items-center gap-3">
+        <button @click="goHome()" class="px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-xs">← Home</button>
+        <input x-model="activeProject.title" @change="saveCurrent()" class="bg-transparent font-semibold text-sm focus:outline-none border-b border-transparent focus:border-cyan-400 px-1" />
+        <span class="text-xs px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300" x-text="activeProject?.niche"></span>
+      </div>
+      <div class="flex items-center gap-2">
+        <select x-model="activeProject.voice" class="bg-slate-900 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs">
+          <template x-for="v in voices" :key="v.id">
+            <option :value="v.id" x-text="v.label"></option>
+          </template>
+        </select>
+        <button @click="previewVoice()" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">🔊 Test</button>
+        <button x-show="activeProject?.concept_art?.characters?.length" @click="screen = 'concept'" class="px-3 py-1.5 rounded-lg bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25 text-xs">🎨 Concept Art</button>
+        <button x-show="activeProject?.choreography?.length" @click="screen = 'vetting'" class="px-3 py-1.5 rounded-lg bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30 text-xs">🎨 Cast Vetting →</button>
+        <button x-show="activeProject?.tracks?.v1?.length" @click="screen = 'editor'" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">Go to Editor →</button>
+        <button @click="toggleFullscreen()" class="px-3 py-1.5 rounded-lg glass text-xs font-medium hover:border-cyan-400/40" title="Maximize">⛶ Maximize</button>
+      </div>
+    </header>
+
+    <main class="max-w-4xl w-full mx-auto px-6 py-8 space-y-6">
+      <!-- Topic Prompt Bar -->
+      <div class="glass rounded-2xl p-5 space-y-3">
+        <label class="text-sm font-medium text-slate-300">Hello — what is today's script about?</label>
+        <div class="flex flex-col sm:flex-row gap-3">
+          <input x-model="topicInput" @keydown.enter="generateScript()" placeholder="e.g. Bonnie and Clyde final ambush, or why anglerfish glow..."
+                 class="flex-1 bg-slate-900/90 border border-white/10 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-cyan-400" />
+          <button @click="generateScript()" class="btn-grad px-5 py-2.5 rounded-xl text-sm font-semibold text-white whitespace-nowrap">
+            ✨ Research & Draft Script
+          </button>
+        </div>
+      </div>
+
+      <!-- Own-Script-First Box + Ghost AI Draft -->
+      <div class="glass rounded-2xl p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-3">
+            <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-300">Script Review</h2>
+            <span class="text-xs px-2.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 mono"
+                  x-text="wordCount + ' words • ~' + estSeconds + 's video'"></span>
+          </div>
+          <button x-show="activeProject?.ai_draft" @click="activeProject.script = activeProject.ai_draft; saveCurrent()"
+                  class="text-xs px-3 py-1 rounded-lg bg-indigo-500/20 text-indigo-300 hover:bg-indigo-500/30">
+            Use AI Draft
+          </button>
+        </div>
+
+        <!-- Ghost Preview Hint -->
+        <div x-show="activeProject?.ai_draft && !activeProject?.script"
+             class="p-4 rounded-xl bg-slate-900/60 border border-dashed border-white/10 text-sm text-slate-400/75 leading-relaxed">
+          <p class="text-[11px] uppercase tracking-wider text-slate-500 mb-1">Ghost AI Preview (type below or click "Use AI Draft")</p>
+          <p x-text="activeProject?.ai_draft"></p>
+        </div>
+
+        <textarea x-model="activeProject.script" rows="9"
+                  placeholder="Write or paste your own script here — or click 'Use AI Draft' above..."
+                  class="w-full bg-slate-950/70 border border-white/10 rounded-xl p-4 text-[17px] leading-relaxed focus:outline-none focus:border-cyan-400"></textarea>
+
+        <!-- Smart Trim & Human Wash Bar -->
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/5">
+          <div class="flex flex-wrap items-center gap-2">
+            <select x-model="targetSeconds" class="bg-slate-900 border border-white/10 rounded-lg px-3 py-2 text-xs">
+              <option value="30">Target: 30s (~78 words)</option>
+              <option value="45">Target: 45s (~117 words)</option>
+              <option value="60">Target: 60s (~156 words)</option>
+            </select>
+            <button @click="washOrTrim(true)" class="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium">
+              ✂️ Smart Trim
+            </button>
+            <button @click="washOrTrim(false)" class="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium">
+              🧼 Run Human Wash
+            </button>
+            <div class="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-2.5 py-1.5 border border-indigo-400/30">
+              <span class="text-xs font-medium text-indigo-200">🎨 AI Pixel Art</span>
+              <span class="text-[10px] text-slate-500 mono"
+                    x-text="cfConfigured ? 'flux-1-schnell' : 'keyless flux fallback'"></span>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button @click="approveAndVet()"
+                    class="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-sm font-medium">
+              🎨 Vet Cast
+            </button>
+            <button @click="approveAndBuild()"
+                    class="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium"
+                    title="Skip the concept-art review and render right away">
+              ⚡ Build Now
+            </button>
+            <button @click="planConceptArt(false)"
+                    class="btn-grad px-6 py-2.5 rounded-xl text-sm font-semibold text-white shadow-lg shadow-cyan-500/20">
+              ✅ Approve Script &amp; Lock Concept Art →
+            </button>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+  </template>
+
+  <!-- ================= SCREEN 2.5: CAST & SCENE VETTING GATE ================= -->
+  <template x-if="screen === 'vetting' && activeProject && activeProject.id">
+    <div class="min-h-screen flex flex-col">
+      <header class="px-6 py-3.5 flex items-center justify-between border-b border-white/5 glass sticky top-0 z-20">
+        <div class="flex items-center gap-3">
+          <button @click="goHome()" class="px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-xs">← Home</button>
+          <button @click="screen = 'script'" class="px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-xs">📝 Script</button>
+          <button x-show="activeProject?.concept_art?.characters?.length" @click="screen = 'concept'" class="px-3 py-1.5 rounded-lg bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25 text-xs">🎨 Concept Art</button>
+          <span class="font-semibold text-sm truncate max-w-xs" x-text="activeProject?.title"></span>
+          <span class="text-xs px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 mono"
+                x-text="'Palette: ' + (activeProject?.sprite_bible?.palette?.name || 'Bubblegum 16')"></span>
+        </div>
+        <div class="flex items-center gap-2">
+          <button x-show="activeProject?.tracks?.v1?.length" @click="screen = 'editor'" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">Go to Editor →</button>
+          <button @click="renderPixelVideo()" class="btn-grad px-4 py-1.5 rounded-lg text-xs font-semibold text-white">🎬 Render Full 1080p60 Video →</button>
+          <button @click="toggleFullscreen()" class="px-3 py-1.5 rounded-lg glass text-xs font-medium hover:border-cyan-400/40" title="Maximize">⛶ Maximize</button>
+        </div>
+      </header>
+
+      <main class="max-w-6xl w-full mx-auto px-6 py-8 space-y-8">
+        <!-- Cast & Props Grid -->
+        <section class="space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-sm font-semibold uppercase tracking-wider text-cyan-300">Cast &amp; Props Vetting</h2>
+              <p class="text-xs text-slate-400">Inspect every 1px-outlined sprite before rendering. Redraw with notes or save to your permanent Cast Library.</p>
+            </div>
+            <button @click="approveAndVet()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">🔄 Regenerate All</button>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <template x-for="sp in activeProject?.sprite_bible?.sprites || []" :key="sp.sprite_id">
+              <div class="glass rounded-2xl p-4 space-y-3 border transition"
+                   :class="sp.vetted ? 'border-emerald-500/50' : 'border-white/10'">
+                <div class="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 class="font-semibold text-sm" x-text="sp.name || sp.sprite_id"></h3>
+                    <span class="text-[11px] text-slate-400 mono" x-text="sp.sprite_id + ' • ' + sp.kind"></span>
+                  </div>
+                  <div class="flex items-center gap-1.5">
+                    <span x-show="sp.from_library" class="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300">Cast Lib</span>
+                    <button @click="openExpand(sp.name || sp.sprite_id, sp.preview_src + '?v=' + previewCacheBust, false)"
+                            class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px]" title="Expand">⛶ Expand</button>
+                  </div>
+                </div>
+
+                <div class="pixel-grid rounded-xl p-4 flex items-center justify-center border border-white/10">
+                  <img :src="sp.preview_src + '?v=' + previewCacheBust" :alt="sp.sprite_id" class="w-28 h-28 object-contain pixelated" />
+                </div>
+
+                <div class="flex items-center gap-2">
+                  <button @click="sp.vetted = !sp.vetted; saveCurrent()"
+                          class="flex-1 py-1.5 rounded-lg text-xs font-medium transition"
+                          :class="sp.vetted ? 'bg-emerald-600/30 text-emerald-200 border border-emerald-500/40' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'">
+                    <span x-text="sp.vetted ? '✅ Vetted' : 'Mark Vetted'"></span>
+                  </button>
+                  <button @click="saveToCastLibrary(sp)"
+                          class="flex-1 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 text-xs font-medium">
+                    💾 Save to Cast Library
+                  </button>
+                </div>
+
+                <div class="flex gap-1.5">
+                  <input x-model="sp.edit_note" placeholder="Redraw note (e.g. rounder wheels, headlights)"
+                         class="flex-1 bg-slate-900 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:border-cyan-400" />
+                  <button @click="redrawSprite(sp)" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium whitespace-nowrap">
+                    🔄 Redraw
+                  </button>
+                </div>
+              </div>
+            </template>
+          </div>
+        </section>
+
+        <!-- Scene Animation Storyboard -->
+        <section class="space-y-4">
+          <div class="flex items-center justify-between">
+            <div>
+              <h2 class="text-sm font-semibold uppercase tracking-wider text-indigo-300">Scene Animation Storyboard</h2>
+              <p class="text-xs text-slate-400">Preview each scene's animated GIF and fine-tune actor movement, FX, or camera before final 1080p60 render.</p>
+            </div>
+            <span class="text-xs text-slate-400 mono" x-text="(activeProject?.choreography?.length || 0) + ' scenes'"></span>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <template x-for="(sc, idx) in activeProject?.choreography || []" :key="idx">
+              <div class="glass rounded-2xl p-4 flex gap-4 border border-white/10">
+                <div class="shrink-0 space-y-1.5">
+                  <img :src="sc.gif_src + '?v=' + previewCacheBust" :alt="'Scene ' + (idx + 1)"
+                       class="w-28 h-48 object-cover rounded-xl border border-white/10 pixelated bg-black" />
+                  <button @click="openExpand('Scene ' + (idx + 1), sc.gif_src + '?v=' + previewCacheBust, false)"
+                          class="w-full py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px]">⛶ Expand</button>
+                </div>
+
+                <div class="flex-1 flex flex-col justify-between gap-3 min-w-0">
+                  <div class="space-y-1.5">
+                    <div class="flex items-center justify-between text-xs mono text-slate-400">
+                      <span x-text="'SCENE #' + (idx + 1)"></span>
+                      <span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300" x-text="sc.bg_style"></span>
+                    </div>
+                    <p class="text-sm leading-relaxed text-slate-100" x-text="sc.narration_line"></p>
+                  </div>
+
+                  <div class="grid grid-cols-2 gap-2 text-xs">
+                    <template x-if="sc.actors && sc.actors.length">
+                      <label class="space-y-1">
+                        <span class="text-[11px] text-slate-400">Lead Anim</span>
+                        <select x-model="sc.actors[0].anim" @change="refreshSceneGif(idx)"
+                                class="w-full bg-slate-900 border border-white/10 rounded-lg px-2 py-1.5 text-xs">
+                          <option value="idle">idle</option>
+                          <option value="run">run</option>
+                          <option value="jolt">jolt</option>
+                          <option value="drive">drive</option>
+                          <option value="talk">talk</option>
+                          <option value="duck">duck</option>
+                          <option value="fall">fall</option>
+                        </select>
+                      </label>
+                    </template>
+                    <label class="space-y-1">
+                      <span class="text-[11px] text-slate-400">FX</span>
+                      <select x-model="sc.fx" @change="refreshSceneGif(idx)"
+                              class="w-full bg-slate-900 border border-white/10 rounded-lg px-2 py-1.5 text-xs">
+                        <option value="none">none</option>
+                        <option value="speed_lines">speed_lines</option>
+                        <option value="rain">rain</option>
+                        <option value="dust">dust</option>
+                        <option value="flash">flash</option>
+                        <option value="shake">shake</option>
+                      </select>
+                    </label>
+                    <label class="space-y-1 col-span-2">
+                      <span class="text-[11px] text-slate-400">Camera</span>
+                      <select x-model="sc.camera" @change="refreshSceneGif(idx)"
+                              class="w-full bg-slate-900 border border-white/10 rounded-lg px-2 py-1.5 text-xs">
+                        <option value="static">static</option>
+                        <option value="pan_left">pan_left</option>
+                        <option value="zoom_in">zoom_in</option>
+                        <option value="impact_shake">impact_shake</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </template>
+          </div>
+        </section>
+
+        <div class="flex justify-end pt-2">
+          <button @click="renderPixelVideo()" class="btn-grad px-7 py-3 rounded-xl text-sm font-semibold text-white shadow-lg shadow-cyan-500/20">
+            🎬 Render Full 1080p60 Video →
+          </button>
+        </div>
+      </main>
+    </div>
+  </template>
+
+  <!-- ================= SCREEN 2.7: LOCKED CONCEPT ART (PASS 1 GATE) ================= -->
+  <template x-if="screen === 'concept' && activeProject && activeProject.id">
+    <div class="min-h-screen flex flex-col">
+      <header class="px-6 py-3.5 flex items-center justify-between border-b border-white/5 glass sticky top-0 z-20">
+        <div class="flex items-center gap-3">
+          <button @click="goHome()" class="px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-xs">← Home</button>
+          <button @click="screen = 'script'" class="px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-xs">📝 Script</button>
+          <span class="font-semibold text-sm truncate max-w-xs" x-text="activeProject?.title"></span>
+          <span class="text-xs px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 mono"
+                x-text="'Pass 1 • ' + ((activeProject?.concept_art?.characters?.length || 0) + (activeProject?.concept_art?.environments?.length || 0)) + ' locked assets'"></span>
+        </div>
+        <div class="flex items-center gap-2">
+          <button @click="planConceptArt(true)" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">🔄 Rebuild Bible</button>
+          <button @click="approveAndBuild()" class="btn-grad px-4 py-1.5 rounded-lg text-xs font-semibold text-white">🎬 Approve &amp; Build Video →</button>
+        </div>
+      </header>
+
+      <main class="max-w-6xl w-full mx-auto px-6 py-8 space-y-8">
+        <section class="glass rounded-2xl p-4 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-sm font-semibold uppercase tracking-wider text-cyan-300">🎨 Locked Concept Art</h2>
+            <span class="text-[11px] text-slate-400 mono"
+                  x-text="activeProject?.concept_art?.warning || 'DeepSeek visual bible → flux-1-schnell PNGs, reused for every beat'"></span>
+          </div>
+          <p class="text-xs text-slate-400 leading-relaxed">
+            Pass 1 reads the whole script once and locks the cast and the worlds. Every beat is then painted from
+            these exact visual DNA strings + seeds, so the same character and location appear in every shot.
+            Regenerate any card that is off before building.
+          </p>
+        </section>
+
+        <template x-if="!(activeProject?.concept_art?.characters?.length || activeProject?.concept_art?.environments?.length)">
+          <div class="glass rounded-2xl p-8 text-center space-y-3">
+            <p class="text-sm text-slate-300">No concept art yet for this script.</p>
+            <button @click="planConceptArt(false)" class="btn-grad px-6 py-2.5 rounded-xl text-sm font-semibold text-white">🎨 Design Concept Art (Pass 1)</button>
+          </div>
+        </template>
+
+        <section class="space-y-4" x-show="activeProject?.concept_art?.characters?.length">
+          <h2 class="text-sm font-semibold uppercase tracking-wider text-indigo-300">Cast</h2>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <template x-for="ch in activeProject?.concept_art?.characters || []" :key="ch.id">
+              <div class="glass rounded-2xl p-4 space-y-3 border border-white/10">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <h3 class="font-semibold text-sm truncate" x-text="ch.name || ch.id"></h3>
+                    <span class="text-[11px] text-slate-400 mono" x-text="ch.id + ' • seed ' + ch.seed"></span>
+                  </div>
+                  <button @click="openExpand(ch.name || ch.id, ch.image_src || '', false)"
+                          class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px]">⛶</button>
+                </div>
+                <div class="pixel-grid rounded-xl p-2 flex items-center justify-center border border-white/10 bg-black/40">
+                  <img :src="ch.image_src ? ch.image_src + '&b=' + previewCacheBust : ''" :alt="ch.id"
+                       x-show="ch.image_src" class="h-56 w-auto object-contain pixelated rounded-lg" />
+                  <span x-show="!ch.image_src" class="text-[11px] text-slate-500 py-10">not painted yet</span>
+                </div>
+                <p class="text-[11px] text-amber-300/80 mono truncate" x-show="ch.art_error" x-text="ch.art_error"></p>
+                <textarea x-model="ch.visual_dna" rows="3"
+                          class="w-full bg-slate-950/70 border border-white/10 rounded-lg p-2 text-[11px] leading-snug focus:outline-none focus:border-cyan-400"></textarea>
+                <button @click="regenerateConcept('character', ch)"
+                        class="w-full py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium">🔄 Regenerate</button>
+              </div>
+            </template>
+          </div>
+        </section>
+
+        <section class="space-y-4" x-show="activeProject?.concept_art?.environments?.length">
+          <h2 class="text-sm font-semibold uppercase tracking-wider text-indigo-300">Worlds</h2>
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <template x-for="env in activeProject?.concept_art?.environments || []" :key="env.id">
+              <div class="glass rounded-2xl p-4 space-y-3 border border-white/10">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <h3 class="font-semibold text-sm truncate" x-text="env.name || env.id"></h3>
+                    <span class="text-[11px] text-slate-400 mono" x-text="env.id + ' • seed ' + env.seed"></span>
+                  </div>
+                  <button @click="openExpand(env.name || env.id, env.image_src || '', false)"
+                          class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px]">⛶</button>
+                </div>
+                <div class="pixel-grid rounded-xl p-2 flex items-center justify-center border border-white/10 bg-black/40">
+                  <img :src="env.image_src ? env.image_src + '&b=' + previewCacheBust : ''" :alt="env.id"
+                       x-show="env.image_src" class="h-56 w-auto object-contain pixelated rounded-lg" />
+                  <span x-show="!env.image_src" class="text-[11px] text-slate-500 py-10">not painted yet</span>
+                </div>
+                <p class="text-[11px] text-amber-300/80 mono truncate" x-show="env.art_error" x-text="env.art_error"></p>
+                <textarea x-model="env.visual_dna" rows="3"
+                          class="w-full bg-slate-950/70 border border-white/10 rounded-lg p-2 text-[11px] leading-snug focus:outline-none focus:border-cyan-400"></textarea>
+                <button @click="regenerateConcept('environment', env)"
+                        class="w-full py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium">🔄 Regenerate</button>
+              </div>
+            </template>
+          </div>
+        </section>
+
+        <div class="flex justify-end pt-2">
+          <button @click="approveAndBuild()" class="btn-grad px-7 py-3 rounded-xl text-sm font-semibold text-white shadow-lg shadow-cyan-500/20">
+            🎬 Approve &amp; Build Video →
+          </button>
+        </div>
+      </main>
+    </div>
+  </template>
+
+  <!-- ================= SCREEN 3: MINIMALIST SHOTCUT EDITOR ================= -->
+  <template x-if="screen === 'editor' && activeProject && activeProject.id">
+    <div class="h-screen w-screen overflow-hidden flex flex-col">
+    <!-- Top Bar -->
+    <header class="px-4 py-2.5 flex items-center justify-between border-b border-white/10 glass shrink-0">
+      <div class="flex items-center gap-3">
+        <button @click="goHome()" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">← Home</button>
+        <button @click="screen = 'script'" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">📝 Script</button>
+        <button x-show="activeProject?.concept_art?.characters?.length" @click="screen = 'concept'" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">🎨 Concept</button>
+        <button x-show="activeProject?.choreography?.length" @click="screen = 'vetting'" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">🎨 Vetting</button>
+        <span class="font-semibold text-sm truncate max-w-xs" x-text="activeProject?.title"></span>
+      </div>
+      <div class="flex items-center gap-2">
+        <button @click="toggleFullscreen()" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs" title="Maximize">⛶ Maximize</button>
+        <a :href="activeProject?.final_video" target="_blank" x-show="activeProject?.final_video"
+           class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">↗ Pop-Out HD</a>
+        <button @click="mendAndRender()" class="btn-grad px-4 py-1.5 rounded-lg text-xs font-semibold text-white">
+          ✨ Render & AI Mend
+        </button>
+        <a :href="'/api/projects/' + activeProject?.id + '/download'" x-show="activeProject?.final_video"
+           class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white">
+          ⬇ Download MP4
+        </a>
+      </div>
+    </header>
+
+    <!-- Resizable Top Split (Preview | AI Editor) -->
+    <div class="flex-1 flex min-h-0 overflow-hidden" id="top-split">
+      <!-- Preview Player -->
+      <div :style="'width:' + leftWidth + '%'" class="h-full p-4 flex flex-col items-center justify-center bg-black/30 min-w-[260px]">
+        <div class="flex-1 w-full flex items-center justify-center min-h-0">
+          <video x-ref="player" x-show="activeProject?.final_video"
+                 :src="activeProject?.final_video ? activeProject.final_video + '?v=' + previewCacheBust : ''"
+                 controls playsinline preload="metadata"
+                 style="max-height: 500px; min-height: 300px;"
+                 class="w-auto max-w-full rounded-2xl border border-white/10 shadow-2xl object-contain bg-black"></video>
+        </div>
+        <div class="pt-2 flex items-center gap-3">
+          <button x-show="activeProject?.final_video"
+                  @click="openExpand(activeProject?.title || 'Preview', activeProject.final_video + '?v=' + previewCacheBust, true)"
+                  class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium">
+            ⛶ Expand
+          </button>
+          <a :href="'/api/projects/' + activeProject?.id + '/download'" x-show="activeProject?.final_video"
+             class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white">
+            ⬇ Download MP4
+          </a>
+        </div>
+      </div>
+
+      <!-- Vertical Splitter -->
+      <div @mousedown="startColResize($event)" class="w-1.5 bg-white/5 hover:bg-cyan-400/60 cursor-col-resize shrink-0 transition"></div>
+
+      <!-- Right: 6,000-Hr AI Editor Chat -->
+      <div class="flex-1 h-full flex flex-col p-4 min-w-[260px] bg-slate-950/40">
+        <div class="flex items-center justify-between pb-2 border-b border-white/5">
+          <span class="text-xs font-semibold uppercase tracking-wider text-cyan-300">AI Senior Editor</span>
+          <span class="text-[11px] text-slate-500">Ask for cuts, music, or caption tweaks</span>
+        </div>
+        <div class="flex-1 overflow-y-auto py-3 space-y-2.5 text-sm">
+          <template x-for="(m, i) in chatMessages" :key="i">
+            <div class="p-3 rounded-xl text-xs leading-relaxed"
+                 :class="m.role === 'user' ? 'bg-indigo-600/25 border border-indigo-500/30 ml-8' : 'bg-slate-900 border border-white/10 mr-8'">
+              <span x-text="m.text"></span>
+            </div>
+          </template>
+        </div>
+        <div class="flex gap-2 pt-2 border-t border-white/5">
+          <input x-model="chatInput" @keydown.enter="sendAiEdit()" placeholder="e.g. Remove clip 2, lower music, make captions bigger..."
+                 class="flex-1 bg-slate-900 border border-white/10 rounded-xl px-3 py-2 text-xs focus:outline-none focus:border-cyan-400" />
+          <button @click="sendAiEdit()" class="btn-grad px-4 py-2 rounded-xl text-xs font-semibold text-white">Apply</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Horizontal Splitter -->
+    <div @mousedown="startRowResize($event)" class="h-1.5 bg-white/5 hover:bg-cyan-400/60 cursor-row-resize shrink-0 transition"></div>
+
+    <!-- Bottom: Minimalist Shotcut Multi-Track Timeline -->
+    <div :style="'height:' + timelineHeight + 'px'" class="shrink-0 bg-[#0b0f1a] border-t border-white/10 p-3 overflow-y-auto space-y-2.5">
+      <!-- Track V1: Video Clips -->
+      <div class="flex items-center gap-2">
+        <div class="w-20 shrink-0 text-[11px] font-semibold mono text-cyan-300">V1 VIDEO</div>
+        <div class="flex-1 flex items-center gap-2 overflow-x-auto pb-1">
+          <template x-for="(clip, idx) in activeProject?.tracks?.v1 || []" :key="clip.id">
+            <div class="glass rounded-lg p-2 shrink-0 w-56 space-y-1.5 border"
+                 :class="clip.role === 'flow_hero' ? 'border-indigo-500/40' : 'border-white/10'">
+              <div class="flex items-center justify-between text-[11px] mono">
+                <span class="font-semibold" x-text="'#' + (idx + 1) + ' ' + clip.id"></span>
+                <div class="flex items-center gap-1">
+                  <button @click="moveClip(idx, -1)" class="px-1 hover:text-cyan-300">←</button>
+                  <button @click="moveClip(idx, 1)" class="px-1 hover:text-cyan-300">→</button>
+                  <button @click="removeClip(clip.id)" class="px-1 text-red-400 hover:text-red-300">✕</button>
+                </div>
+              </div>
+              <img :src="clip.keyframe_src" class="w-full h-16 object-cover rounded-md border border-white/10" x-show="clip.keyframe_src" :alt="clip.id" />
+              <div class="flex items-center gap-1.5 text-[11px]">
+                <span class="text-slate-400">Dur:</span>
+                <input type="number" step="0.2" min="0.8" x-model.number="clip.duration"
+                       class="w-14 bg-slate-900 border border-white/10 rounded px-1.5 py-0.5 mono text-[11px]" />
+                <span class="text-slate-500">s</span>
+              </div>
+              <div class="flex items-center gap-1 pt-0.5">
+                <a x-show="clip.keyframe_src" :href="clip.keyframe_src" :download="clip.id + '_keyframe.jpg'"
+                   class="flex-1 text-center text-[10px] py-1 px-1 rounded bg-cyan-500/20 text-cyan-200 hover:bg-cyan-500/30 whitespace-nowrap">
+                  ⬇ Keyframe
+                </a>
+                <label class="flex-1 text-center text-[10px] py-1 px-1 rounded bg-slate-800 hover:bg-slate-700 cursor-pointer whitespace-nowrap">
+                  Upload .mp4
+                  <input type="file" accept="video/*,image/*" class="hidden" @change="uploadClip(clip.id, $event)" />
+                </label>
+              </div>
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- Track T1: Captions -->
+      <div class="flex items-center gap-3 text-xs">
+        <div class="w-20 shrink-0 text-[11px] font-semibold mono text-amber-300">T1 SUBS</div>
+        <label class="flex items-center gap-1.5">
+          <input type="checkbox" x-model="activeProject.tracks.t1_captions.enabled" />
+          <span>On</span>
+        </label>
+        <label class="flex items-center gap-1">Size:
+          <input type="number" x-model.number="activeProject.tracks.t1_captions.font_size" class="w-14 bg-slate-900 border border-white/10 rounded px-1.5 py-0.5 mono" />
+        </label>
+        <label class="flex items-center gap-1">Color:
+          <input type="color" x-model="activeProject.tracks.t1_captions.color" class="w-7 h-6 bg-transparent border-0" />
+        </label>
+        <label class="flex items-center gap-1">Y-Pos:
+          <input type="number" step="20" x-model.number="activeProject.tracks.t1_captions.margin_v" class="w-16 bg-slate-900 border border-white/10 rounded px-1.5 py-0.5 mono" />
+        </label>
+      </div>
+
+      <!-- Track A1 & A2: Audio -->
+      <div class="flex flex-wrap items-center gap-6 text-xs">
+        <div class="flex items-center gap-2">
+          <div class="w-20 shrink-0 text-[11px] font-semibold mono text-emerald-300">A1 VOICE</div>
+          <select x-model="activeProject.voice" class="bg-slate-900 border border-white/10 rounded px-2 py-1 text-xs">
+            <template x-for="v in voices" :key="v.id">
+              <option :value="v.id" x-text="v.label"></option>
+            </template>
+          </select>
+          <label class="flex items-center gap-1"><input type="checkbox" x-model="activeProject.tracks.a1_voice.muted" /> Mute</label>
+        </div>
+        <div class="flex items-center gap-2">
+          <div class="w-20 shrink-0 text-[11px] font-semibold mono text-purple-300">A2 MUSIC</div>
+          <select x-model="activeProject.tracks.a2_music.src" class="bg-slate-900 border border-white/10 rounded px-2 py-1 text-xs">
+            <option value="">None</option>
+            <template x-for="m in musicFiles" :key="m">
+              <option :value="m" x-text="m.replace('/shared/', '')"></option>
+            </template>
+          </select>
+          <label class="flex items-center gap-1">Vol:
+            <input type="range" min="0" max="0.4" step="0.02" x-model.number="activeProject.tracks.a2_music.volume" class="w-20" />
+          </label>
+          <label class="flex items-center gap-1"><input type="checkbox" x-model="activeProject.tracks.a2_music.muted" /> Mute</label>
+        </div>
+      </div>
+    </div>
+  </div>
+  </template>
+
+  <!-- Expand Preview Modal -->
+  <div x-show="expandModal.show" @click.self="expandModal.show = false" class="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-6">
+    <div class="glass rounded-2xl p-5 max-w-3xl w-full max-h-[92vh] flex flex-col gap-3">
+      <div class="flex items-center justify-between">
+        <h3 class="font-semibold text-sm" x-text="expandModal.title"></h3>
+        <button @click="expandModal.show = false" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">✕ Close</button>
+      </div>
+      <div class="flex-1 min-h-0 flex items-center justify-center bg-black/40 rounded-xl p-3">
+        <template x-if="!expandModal.isVideo">
+          <img :src="expandModal.src" class="max-h-[75vh] w-auto object-contain pixelated rounded-lg" />
+        </template>
+        <template x-if="expandModal.isVideo">
+          <video :src="expandModal.src" controls autoplay class="max-h-[75vh] w-auto rounded-lg"></video>
+        </template>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= MODALS (SETTINGS & TRENDS) ================= -->
+  <div x-show="showSettings" class="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+    <div class="glass rounded-2xl p-6 max-w-md w-full space-y-4">
+      <div class="flex items-center justify-between">
+        <h3 class="font-semibold">Settings</h3>
+        <button @click="showSettings = false" class="text-slate-400 hover:text-white">✕</button>
+      </div>
+      <div class="space-y-1.5">
+        <label class="text-xs text-slate-400">DeepSeek API Key (stored in .env)</label>
+        <input type="password" x-model="apiKeyInput" placeholder="sk-..." class="w-full bg-slate-900 border border-white/10 rounded-lg px-3 py-2 text-sm mono" />
+      </div>
+      <button @click="saveApiKey()" class="btn-grad w-full py-2.5 rounded-xl text-sm font-semibold text-white">Save API Key</button>
+
+      <div class="pt-3 border-t border-white/10 space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          <h4 class="text-xs font-semibold uppercase tracking-wider text-cyan-300">🎨 AI Pixel-Art Provider</h4>
+          <span class="text-[11px] px-2 py-0.5 rounded-full mono"
+                :class="cfConfigured ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-200'"
+                x-text="cfConfigured ? 'Cloudflare flux-1-schnell' : (artStatus.default_provider === 'retro-diffusion' ? 'Retro-Diffusion rd-flow-64' : 'No provider')"></span>
+        </div>
+        <p class="text-[11px] text-slate-500 leading-relaxed">
+          Optional: paste a free Cloudflare Workers AI Account ID + token for the primary
+          <span class="mono text-slate-400">flux-1-schnell</span> art path. Without them, beat frames are painted by
+          <span class="mono text-slate-400">Retro-Diffusion/rd-flow-64</span> on Hugging Face
+          (<span class="mono text-slate-400">PIXEL_ART_DISABLE_RETRO</span> turns it off). Photo/stock scraping is never used.
+        </p>
+        <div class="space-y-1.5">
+          <label class="text-xs text-slate-400">Cloudflare Account ID</label>
+          <input x-model="cfAccountInput" placeholder="023e105f4ecef8ad9ca31a8372d0c353" class="w-full bg-slate-900 border border-white/10 rounded-lg px-3 py-2 text-sm mono" />
+        </div>
+        <div class="space-y-1.5">
+          <label class="text-xs text-slate-400">Cloudflare API Token</label>
+          <input type="password" x-model="cfTokenInput" placeholder="Workers AI: Read" class="w-full bg-slate-900 border border-white/10 rounded-lg px-3 py-2 text-sm mono" />
+        </div>
+        <button @click="saveArtSettings()" class="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-sm font-semibold">Save Art Provider</button>
+      </div>
+    </div>
+  </div>
+
+  <div x-show="showTrends" class="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+    <div class="glass rounded-2xl p-6 max-w-2xl w-full max-h-[85vh] flex flex-col space-y-4">
+      <div class="flex items-center justify-between">
+        <h3 class="font-semibold">🔍 Live Trend & SEO Research</h3>
+        <button @click="showTrends = false" class="text-slate-400 hover:text-white">✕</button>
+      </div>
+      <div class="flex gap-2">
+        <input x-model="trendSeed" placeholder="Optional keyword (or leave blank for niche)" class="flex-1 bg-slate-900 border border-white/10 rounded-lg px-3 py-2 text-sm" />
+        <button @click="runResearch()" class="btn-grad px-4 py-2 rounded-lg text-xs font-semibold text-white">Search Live</button>
+      </div>
+      <div class="flex-1 overflow-y-auto space-y-3">
+        <template x-for="(idea, idx) in trendIdeas" :key="idx">
+          <div class="p-3.5 rounded-xl bg-slate-900/80 border border-white/10 space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-sm" x-text="idea.title"></span>
+              <button @click="useIdea(idea)" class="px-2.5 py-1 rounded bg-cyan-500/20 text-cyan-300 text-xs hover:bg-cyan-500/30">Use Idea →</button>
+            </div>
+            <p class="text-xs text-slate-300" x-text="idea.hook"></p>
+            <p class="text-[11px] text-slate-500" x-text="idea.why"></p>
+          </div>
+        </template>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function studioApp() {
+      return {
+        screen: 'home',
+        projects: [],
+        niches: [],
+        voices: [],
+        musicFiles: [],
+        castLibrary: {},
+        selectedNiche: 'Mystery & Suspense',
+        newNicheInput: '',
+        apiKeySet: false,
+        apiKeyInput: '',
+        cfConfigured: false,
+        cfAccountInput: '',
+        cfTokenInput: '',
+        artStatus: { cf_configured: false, gradio_fallback: true, default_provider: 'retro-diffusion' },
+        showSettings: false,
+        showTrends: false,
+        expandModal: { show: false, title: '', src: '', isVideo: false },
+        trendSeed: '',
+        trendIdeas: [],
+        activeProject: {
+          id: '',
+          title: '',
+          niche: '',
+          topic: '',
+          script: '',
+          ai_draft: '',
+          last_voiced_script: '',
+          voice: '',
+          visual_mode: 'pixel',
+          status: 'draft',
+          final_video: '',
+          style_bible: { seed: 42424, character_anchor: '', visual_anchor: '' },
+          sprite_bible: { palette: { name: 'Bubblegum 16' }, sprites: [] },
+          choreography: [],
+          concept_art: {},
+          scenes: [],
+          tracks: {
+            v1: [],
+            t1_captions: { enabled: true, font_size: 78, color: '#FFFF00', margin_v: 340, src: '' },
+            a1_voice: { src: '', muted: false, volume: 1.0 },
+            a2_music: { src: '', muted: false, volume: 0.12 }
+          }
+        },
+        topicInput: '',
+        targetSeconds: '45',
+        chatMessages: [{ role: 'ai', text: 'I am your Senior AI Editor. Ask me to trim clips, adjust captions, swap music, or rewrite lines.' }],
+        chatInput: '',
+        leftWidth: 48,
+        timelineHeight: 270,
+        previewCacheBust: Date.now(),
+        loading: false,
+        loadingMsg: '',
+        progressPct: 0,
+        toast: { show: false, msg: '', type: 'ok' },
+
+        get wordCount() {
+          const s = (this.activeProject?.script || '').trim();
+          return s ? s.split(/\s+/).length : 0;
+        },
+        get estSeconds() {
+          return this.wordCount ? Math.max(1, Math.round(this.wordCount / 2.6)) : 0;
+        },
+
+        notify(msg, type = 'ok') {
+          this.toast = { show: true, msg, type };
+          setTimeout(() => { this.toast.show = false; }, 5000);
+        },
+
+        async api(url, opts = {}) {
+          const res = await fetch(url, opts);
+          if (!res.ok) {
+            let err = `${res.status} ${res.statusText || 'Request failed'}`;
+            try {
+              const d = await res.json();
+              if (d && d.detail) err = typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail);
+            } catch {}
+            console.error(`[api] ${opts.method || 'GET'} ${url} ->`, err);
+            this.notify(err.length > 400 ? err.slice(0, 400) + '…' : err, 'error');
+            throw new Error(err);
+          }
+          return res.json();
+        },
+
+        async init() {
+          const data = await this.api('/api/bootstrap');
+          this.projects = data.projects;
+          this.niches = data.niches;
+          if (this.niches.length) this.selectedNiche = this.niches[0];
+          this.voices = data.voices;
+          this.musicFiles = data.music_files;
+          this.apiKeySet = data.api_key_set;
+          this.castLibrary = data.cast_library || {};
+          this.cfConfigured = !!data.cf_configured;
+          this.artStatus = data.art_status || { cf_configured: this.cfConfigured, gradio_fallback: true, default_provider: 'retro-diffusion' };
+        },
+
+        async goHome() {
+          await this.init();
+          this.screen = 'home';
+        },
+
+        async saveApiKey() {
+          const d = await this.api('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ api_key: this.apiKeyInput })
+          });
+          this.apiKeySet = d.api_key_set;
+          this.showSettings = false;
+          this.notify('API Key saved!');
+        },
+
+        async saveArtSettings() {
+          const d = await this.api('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cf_account_id: this.cfAccountInput, cf_api_token: this.cfTokenInput })
+          });
+          this.cfConfigured = !!d.cf_configured;
+          this.artStatus = d.art_status || this.artStatus;
+          this.showSettings = false;
+          this.notify(this.cfConfigured
+            ? 'Cloudflare flux-1-schnell is now the primary art provider.'
+            : 'Art settings saved — Retro-Diffusion rd-flow-64 remains the painting fallback.');
+        },
+
+        async addNiche() {
+          if (!this.newNicheInput.trim()) return;
+          const d = await this.api('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ new_niche: this.newNicheInput.trim() })
+          });
+          this.niches = d.niches;
+          this.selectedNiche = this.newNicheInput.trim();
+          this.newNicheInput = '';
+          this.notify('Niche added!');
+        },
+
+        async createProject() {
+          this.activeProject = await this.api('/api/projects', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ niche: this.selectedNiche, title: 'Untitled Short' })
+          });
+          this.topicInput = '';
+          this.screen = 'script';
+        },
+
+        async openProject(pid) {
+          this.activeProject = await this.api('/api/projects/' + pid);
+          if (!this.activeProject.visual_mode) this.activeProject.visual_mode = 'pixel';
+          if (!this.activeProject.sprite_bible) this.activeProject.sprite_bible = { palette: { name: 'Bubblegum 16' }, sprites: [] };
+          if (!this.activeProject.choreography) this.activeProject.choreography = [];
+          if (!this.activeProject.concept_art) this.activeProject.concept_art = {};
+          this.topicInput = this.activeProject.topic || '';
+          if (this.activeProject.tracks?.v1?.length) this.screen = 'editor';
+          else if (this.activeProject.concept_art?.characters?.length) this.screen = 'concept';
+          else if (this.activeProject.choreography?.length) this.screen = 'vetting';
+          else this.screen = 'script';
+        },
+
+        async saveCurrent() {
+          if (!this.activeProject) return;
+          await this.api(`/api/projects/${this.activeProject.id}/save`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(this.activeProject)
+          });
+        },
+
+        async runResearch() {
+          this.loading = true; this.progressPct = 0; this.loadingMsg = 'Searching live trends...';
+          try {
+            const d = await this.api('/api/research', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ niche: this.selectedNiche, seed: this.trendSeed })
+            });
+            this.trendIdeas = d.ideas || [];
+          } finally { this.loading = false; }
+        },
+
+        async useIdea(idea) {
+          this.showTrends = false;
+          await this.createProject();
+          this.topicInput = idea.title;
+          await this.generateScript();
+        },
+
+        async previewVoice() {
+          const d = await this.api('/api/tts/preview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ voice: this.activeProject.voice })
+          });
+          new Audio(d.url + '?v=' + Date.now()).play();
+        },
+
+        async generateScript() {
+          if (!this.topicInput.trim()) return this.notify('Enter a topic first', 'error');
+          this.loading = true; this.progressPct = 0; this.loadingMsg = 'Pulling real facts & drafting anti-clanker script...';
+          try {
+            this.activeProject = await this.api(`/api/projects/${this.activeProject.id}/generate_script`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ topic: this.topicInput, niche: this.activeProject.niche })
+            });
+            this.notify('Fact-grounded script ready!');
+          } finally { this.loading = false; }
+        },
+
+        async washOrTrim(doTrim) {
+          if (!this.activeProject.script.trim()) return this.notify('Write or load a script first', 'error');
+          this.loading = true; this.progressPct = 0; this.loadingMsg = doTrim ? 'Smart trimming & washing...' : 'Running Anti-Clanker Human Wash...';
+          try {
+            const d = await this.api(`/api/projects/${this.activeProject.id}/wash_or_trim`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                script: this.activeProject.script,
+                target_seconds: doTrim ? parseInt(this.targetSeconds) : null
+              })
+            });
+            this.activeProject.script = d.script;
+            this.notify(`Washed! Scrubbed ${d.caught.length} AI tells (${d.word_count} words).`);
+          } finally { this.loading = false; }
+        },
+
+        startProgressPoll(pid) {
+          return setInterval(async () => {
+            try {
+              const res = await fetch(`/api/projects/${pid}/progress`);
+              if (res.ok) {
+                const p = await res.json();
+                if (typeof p.pct === 'number') this.progressPct = p.pct;
+                if (p.step) this.loadingMsg = p.step;
+              }
+            } catch {}
+          }, 800);
+        },
+
+        async approveAndVet() {
+          if (!this.activeProject.script.trim()) return this.notify('Script is empty!', 'error');
+          this.loading = true; this.progressPct = 0; this.loadingMsg = 'Designing pixel cast & animated storyboards...';
+          const poller = this.startProgressPoll(this.activeProject.id);
+          try {
+            this.activeProject = await this.api(`/api/projects/${this.activeProject.id}/generate_cast`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                script: this.activeProject.script,
+                voice: this.activeProject.voice,
+                title: this.activeProject.title
+              })
+            });
+            this.previewCacheBust = Date.now();
+            this.screen = 'vetting';
+            this.notify('Cast & scene GIFs ready for vetting!');
+          } finally {
+            clearInterval(poller);
+            this.loading = false;
+          }
+        },
+
+        async redrawSprite(sp) {
+          this.loading = true; this.progressPct = 0; this.loadingMsg = `Redrawing ${sp.name || sp.sprite_id}...`;
+          try {
+            this.activeProject = await this.api(`/api/projects/${this.activeProject.id}/redraw_sprite`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ sprite_id: sp.sprite_id, edit_note: sp.edit_note || '' })
+            });
+            this.previewCacheBust = Date.now();
+            this.notify(`Redrew ${sp.name || sp.sprite_id}!`);
+          } finally { this.loading = false; }
+        },
+
+        async saveToCastLibrary(sp) {
+          await this.api('/api/cast/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sprite: sp, palette: this.activeProject.sprite_bible?.palette })
+          });
+          sp.vetted = true;
+          sp.from_library = true;
+          await this.saveCurrent();
+          this.notify(`Saved "${sp.name || sp.sprite_id}" to permanent Cast Library!`);
+        },
+
+        async refreshSceneGif(idx) {
+          const sc = this.activeProject.choreography[idx];
+          if (!sc) return;
+          const d = await this.api(`/api/projects/${this.activeProject.id}/refresh_scene_gif`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ scene_idx: idx, scene: sc })
+          });
+          sc.gif_src = d.gif_src;
+          this.previewCacheBust = Date.now();
+        },
+
+        async planConceptArt(force = false) {
+          if (!this.activeProject.script.trim()) return this.notify('Script is empty!', 'error');
+          this.loading = true; this.progressPct = 0;
+          this.loadingMsg = 'Pass 1: DeepSeek locking the cast & worlds, then painting them...';
+          const poller = this.startProgressPoll(this.activeProject.id);
+          try {
+            await this.saveCurrent();
+            const d = await this.api(`/api/projects/${this.activeProject.id}/plan_concept_art`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ force: !!force })
+            });
+            this.activeProject = d.project;
+            this.previewCacheBust = Date.now();
+            this.screen = 'concept';
+            const warn = (d.concept_art || {}).warning;
+            this.notify(warn ? `Concept art ready (${warn.slice(0, 90)})` : 'Concept art locked — approve to build.');
+          } finally {
+            clearInterval(poller);
+            this.loading = false;
+          }
+        },
+
+        async regenerateConcept(kind, asset) {
+          this.loading = true; this.progressPct = 0;
+          this.loadingMsg = `Repainting ${asset.name || asset.id}...`;
+          try {
+            const d = await this.api(`/api/projects/${this.activeProject.id}/concept_art/regenerate`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ kind, id: asset.id, visual_dna: asset.visual_dna, new_seed: true })
+            });
+            this.activeProject = d.project;
+            this.previewCacheBust = Date.now();
+            this.notify(`${asset.name || asset.id} repainted — beats re-choreographed.`);
+          } finally { this.loading = false; }
+        },
+
+        async renderPixelVideo() {
+          this.loading = true; this.progressPct = 0; this.loadingMsg = 'Rendering 1080p60 pixel video...';
+          const poller = this.startProgressPoll(this.activeProject.id);
+          try {
+            this.activeProject = await this.api(`/api/projects/${this.activeProject.id}/render_pixel_video`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                choreography: this.activeProject.choreography,
+                voice: this.activeProject.voice,
+                title: this.activeProject.title
+              })
+            });
+            this.previewCacheBust = Date.now();
+            this.screen = 'editor';
+            this.notify('1080p60 Pixel Video rendered!');
+          } finally {
+            clearInterval(poller);
+            this.loading = false;
+          }
+        },
+
+        openExpand(title, src, isVideo = false) {
+          this.expandModal = { show: true, title, src, isVideo };
+        },
+
+        async approveAndBuild() {
+          if (!this.activeProject.script.trim()) return this.notify('Script is empty!', 'error');
+          this.loading = true; this.progressPct = 0; this.loadingMsg = 'Generating human voice, consistent visuals & 1080p60 render...';
+          const poller = this.startProgressPoll(this.activeProject.id);
+          try {
+            this.activeProject = await this.api(`/api/projects/${this.activeProject.id}/build_media`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                script: this.activeProject.script,
+                voice: this.activeProject.voice,
+                title: this.activeProject.title,
+                visual_mode: 'pixel'
+              })
+            });
+            this.previewCacheBust = Date.now();
+            this.screen = 'editor';
+            this.notify('Video built & ready!');
+          } finally {
+            clearInterval(poller);
+            this.loading = false;
+          }
+        },
+
+        async mendAndRender() {
+          this.loading = true; this.progressPct = 0; this.loadingMsg = 'AI Rescanning edits & rendering 1080p60...';
+          const poller = this.startProgressPoll(this.activeProject.id);
+          try {
+            await this.saveCurrent();
+            this.activeProject = await this.api(`/api/projects/${this.activeProject.id}/mend_and_render`, { method: 'POST' });
+            this.previewCacheBust = Date.now();
+            this.notify('Rendered!');
+          } finally {
+            clearInterval(poller);
+            this.loading = false;
+          }
+        },
+
+        async sendAiEdit() {
+          if (!this.chatInput.trim()) return;
+          const msg = this.chatInput.trim();
+          this.chatMessages.push({ role: 'user', text: msg });
+          this.chatInput = '';
+          this.loading = true; this.progressPct = 0; this.loadingMsg = 'AI Editor applying changes...';
+          const poller = this.startProgressPoll(this.activeProject.id);
+          try {
+            await this.saveCurrent();
+            const d = await this.api(`/api/projects/${this.activeProject.id}/ai_edit`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ instruction: msg })
+            });
+            this.activeProject = d.project;
+            this.chatMessages.push({ role: 'ai', text: d.reply });
+            this.previewCacheBust = Date.now();
+            this.notify('AI edit applied & re-rendered!');
+          } catch (e) {
+            const msg = String(e && e.message ? e.message : e);
+            this.chatMessages.push({ role: 'ai', text: '⚠️ Edit failed: ' + msg.split('\n').slice(-2).join(' ') });
+          } finally {
+            clearInterval(poller);
+            this.loading = false;
+          }
+        },
+
+        async uploadClip(clipId, event) {
+          const file = event.target.files[0];
+          if (!file) return;
+          const fd = new FormData();
+          fd.append('clip_id', clipId);
+          fd.append('file', file);
+          this.loading = true; this.progressPct = 0; this.loadingMsg = 'Uploading clip...';
+          try {
+            this.activeProject = await this.api(`/api/projects/${this.activeProject.id}/upload_clip`, { method: 'POST', body: fd });
+            this.notify('Clip replaced! Click Render & AI Mend to preview.');
+          } finally { this.loading = false; }
+        },
+
+        moveClip(idx, dir) {
+          const arr = this.activeProject.tracks.v1;
+          const target = idx + dir;
+          if (target < 0 || target >= arr.length) return;
+          [arr[idx], arr[target]] = [arr[target], arr[idx]];
+        },
+
+        removeClip(cid) {
+          this.activeProject.tracks.v1 = this.activeProject.tracks.v1.filter(c => c.id !== cid);
+        },
+
+        toggleFullscreen() {
+          if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+          else document.exitFullscreen();
+        },
+
+        handleSpace(e) {
+          if (this.screen !== 'editor') return;
+          if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
+          e.preventDefault();
+          const v = this.$refs.player;
+          if (v) v.paused ? v.play() : v.pause();
+        },
+
+        startColResize(e) {
+          const startX = e.clientX;
+          const startW = this.leftWidth;
+          const onMove = (ev) => {
+            const dx = ((ev.clientX - startX) / window.innerWidth) * 100;
+            this.leftWidth = Math.min(75, Math.max(25, startW + dx));
+          };
+          const onUp = () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
+          window.addEventListener('mousemove', onMove);
+          window.addEventListener('mouseup', onUp);
+        },
+
+        startRowResize(e) {
+          const startY = e.clientY;
+          const startH = this.timelineHeight;
+          const onMove = (ev) => {
+            this.timelineHeight = Math.min(480, Math.max(140, startH - (ev.clientY - startY)));
+          };
+          const onUp = () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
+          window.addEventListener('mousemove', onMove);
+          window.addEventListener('mouseup', onUp);
+        }
+      };
+    }
+  </script>
+</body>
+</html>
