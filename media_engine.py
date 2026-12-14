@@ -1,14 +1,13 @@
 """Timeline audio/video assembly for the AI pixel-art (Dead Cells style) pipeline.
 
-Deliberately contains ZERO network calls and ZERO image scraping: every visual is painted
-by `pixel_engine.py` from the locked concept bible (commercial-safe for YouTube), and the
-only audio inputs are the edge-tts/gTTS voiceover, a locally synthesized ambient bed and a
-locally synthesized whoosh. `compile_timeline()` stitches those into the deliverable.
+Deliberately contains ZERO network calls and ZERO image scraping: every visual is
+painted by `pixel_engine.generate_pixel_art` from a real image-model tier and the
+locked concept bible (commercial-safe for YouTube). The only audio inputs are the
+edge-tts/gTTS voiceover, a locally synthesized ambient bed and a locally synthesized
+whoosh. `compile_timeline()` stitches those into the deliverable.
 """
 import os
 import subprocess
-
-import pixel_engine
 
 
 def validate_media(path: str) -> bool:
@@ -22,12 +21,6 @@ def validate_media(path: str) -> bool:
         return res.returncode == 0 and bool(res.stdout.strip())
     except Exception:
         return False
-
-
-def render_pixel_clip(scene_choreo: dict, sprite_map: dict, palette: dict, idx: int,
-                      duration: float, out_dir: str) -> dict:
-    """Render one pixel choreography scene to media/clip_<idx>.mp4 (procedural only)."""
-    return pixel_engine.render_scene_mp4(scene_choreo, sprite_map, palette, idx, duration, out_dir)
 
 
 MUSIC_BED_FILE = "auto_ambient.mp3"
@@ -83,9 +76,9 @@ def ensure_whoosh_sfx(base_dir: str = ".") -> str:
     return ""
 
 
-# Calm xfade vocabulary: only the three cleanest transitions ship. Hard wipes and slides
-# read as cheap "video template" energy, so stored projects are normalized onto these.
-XFADE_TRANSITIONS = ("dissolve", "smoothleft", "fadeblack")
+# Calm transition vocabulary: dissolves, a slow slide, a dip-to-black and one soft
+# left wipe. Stored projects are normalized onto these.
+XFADE_TRANSITIONS = ("dissolve", "smoothleft", "fadeblack", "wipeleft")
 XFADE_DUR = 0.22
 
 

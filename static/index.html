@@ -148,7 +148,6 @@
         </select>
         <button @click="previewVoice()" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">🔊 Test</button>
         <button x-show="activeProject?.concept_art?.characters?.length" @click="screen = 'concept'" class="px-3 py-1.5 rounded-lg bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25 text-xs">🎨 Concept Art</button>
-        <button x-show="activeProject?.choreography?.length" @click="screen = 'vetting'" class="px-3 py-1.5 rounded-lg bg-indigo-500/20 text-indigo-200 hover:bg-indigo-500/30 text-xs">🎨 Cast Vetting →</button>
         <button x-show="activeProject?.tracks?.v1?.length" @click="screen = 'editor'" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">Go to Editor →</button>
         <button @click="toggleFullscreen()" class="px-3 py-1.5 rounded-lg glass text-xs font-medium hover:border-cyan-400/40" title="Maximize">⛶ Maximize</button>
       </div>
@@ -209,14 +208,10 @@
             <div class="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-2.5 py-1.5 border border-indigo-400/30">
               <span class="text-xs font-medium text-indigo-200">🎨 AI Pixel Art</span>
               <span class="text-[10px] text-slate-500 mono"
-                    x-text="cfConfigured ? 'flux-1-schnell' : 'keyless flux fallback'"></span>
+                    x-text="colabConfigured ? 'Colab GPU (Tier 0)' : (cfConfigured ? 'flux-1-schnell (Tier 2)' : 'Pixel-art HF → Pollinations (Tiers 1/3)')"></span>
             </div>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <button @click="approveAndVet()"
-                    class="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-sm font-medium">
-              🎨 Vet Cast
-            </button>
             <button @click="approveAndBuild()"
                     class="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium"
                     title="Skip the concept-art review and render right away">
@@ -231,159 +226,6 @@
       </div>
     </main>
   </div>
-  </template>
-
-  <!-- ================= SCREEN 2.5: CAST & SCENE VETTING GATE ================= -->
-  <template x-if="screen === 'vetting' && activeProject && activeProject.id">
-    <div class="min-h-screen flex flex-col">
-      <header class="px-6 py-3.5 flex items-center justify-between border-b border-white/5 glass sticky top-0 z-20">
-        <div class="flex items-center gap-3">
-          <button @click="goHome()" class="px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-xs">← Home</button>
-          <button @click="screen = 'script'" class="px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-xs">📝 Script</button>
-          <button x-show="activeProject?.concept_art?.characters?.length" @click="screen = 'concept'" class="px-3 py-1.5 rounded-lg bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25 text-xs">🎨 Concept Art</button>
-          <span class="font-semibold text-sm truncate max-w-xs" x-text="activeProject?.title"></span>
-          <span class="text-xs px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 mono"
-                x-text="'Palette: ' + (activeProject?.sprite_bible?.palette?.name || 'Bubblegum 16')"></span>
-        </div>
-        <div class="flex items-center gap-2">
-          <button x-show="activeProject?.tracks?.v1?.length" @click="screen = 'editor'" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">Go to Editor →</button>
-          <button @click="renderPixelVideo()" class="btn-grad px-4 py-1.5 rounded-lg text-xs font-semibold text-white">🎬 Render Full 1080p60 Video →</button>
-          <button @click="toggleFullscreen()" class="px-3 py-1.5 rounded-lg glass text-xs font-medium hover:border-cyan-400/40" title="Maximize">⛶ Maximize</button>
-        </div>
-      </header>
-
-      <main class="max-w-6xl w-full mx-auto px-6 py-8 space-y-8">
-        <!-- Cast & Props Grid -->
-        <section class="space-y-4">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 class="text-sm font-semibold uppercase tracking-wider text-cyan-300">Cast &amp; Props Vetting</h2>
-              <p class="text-xs text-slate-400">Inspect every 1px-outlined sprite before rendering. Redraw with notes or save to your permanent Cast Library.</p>
-            </div>
-            <button @click="approveAndVet()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">🔄 Regenerate All</button>
-          </div>
-          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            <template x-for="sp in activeProject?.sprite_bible?.sprites || []" :key="sp.sprite_id">
-              <div class="glass rounded-2xl p-4 space-y-3 border transition"
-                   :class="sp.vetted ? 'border-emerald-500/50' : 'border-white/10'">
-                <div class="flex items-center justify-between gap-2">
-                  <div>
-                    <h3 class="font-semibold text-sm" x-text="sp.name || sp.sprite_id"></h3>
-                    <span class="text-[11px] text-slate-400 mono" x-text="sp.sprite_id + ' • ' + sp.kind"></span>
-                  </div>
-                  <div class="flex items-center gap-1.5">
-                    <span x-show="sp.from_library" class="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300">Cast Lib</span>
-                    <button @click="openExpand(sp.name || sp.sprite_id, sp.preview_src + '?v=' + previewCacheBust, false)"
-                            class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px]" title="Expand">⛶ Expand</button>
-                  </div>
-                </div>
-
-                <div class="pixel-grid rounded-xl p-4 flex items-center justify-center border border-white/10">
-                  <img :src="sp.preview_src + '?v=' + previewCacheBust" :alt="sp.sprite_id" class="w-28 h-28 object-contain pixelated" />
-                </div>
-
-                <div class="flex items-center gap-2">
-                  <button @click="sp.vetted = !sp.vetted; saveCurrent()"
-                          class="flex-1 py-1.5 rounded-lg text-xs font-medium transition"
-                          :class="sp.vetted ? 'bg-emerald-600/30 text-emerald-200 border border-emerald-500/40' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'">
-                    <span x-text="sp.vetted ? '✅ Vetted' : 'Mark Vetted'"></span>
-                  </button>
-                  <button @click="saveToCastLibrary(sp)"
-                          class="flex-1 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 text-xs font-medium">
-                    💾 Save to Cast Library
-                  </button>
-                </div>
-
-                <div class="flex gap-1.5">
-                  <input x-model="sp.edit_note" placeholder="Redraw note (e.g. rounder wheels, headlights)"
-                         class="flex-1 bg-slate-900 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs focus:outline-none focus:border-cyan-400" />
-                  <button @click="redrawSprite(sp)" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium whitespace-nowrap">
-                    🔄 Redraw
-                  </button>
-                </div>
-              </div>
-            </template>
-          </div>
-        </section>
-
-        <!-- Scene Animation Storyboard -->
-        <section class="space-y-4">
-          <div class="flex items-center justify-between">
-            <div>
-              <h2 class="text-sm font-semibold uppercase tracking-wider text-indigo-300">Scene Animation Storyboard</h2>
-              <p class="text-xs text-slate-400">Preview each scene's animated GIF and fine-tune actor movement, FX, or camera before final 1080p60 render.</p>
-            </div>
-            <span class="text-xs text-slate-400 mono" x-text="(activeProject?.choreography?.length || 0) + ' scenes'"></span>
-          </div>
-
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <template x-for="(sc, idx) in activeProject?.choreography || []" :key="idx">
-              <div class="glass rounded-2xl p-4 flex gap-4 border border-white/10">
-                <div class="shrink-0 space-y-1.5">
-                  <img :src="sc.gif_src + '?v=' + previewCacheBust" :alt="'Scene ' + (idx + 1)"
-                       class="w-28 h-48 object-cover rounded-xl border border-white/10 pixelated bg-black" />
-                  <button @click="openExpand('Scene ' + (idx + 1), sc.gif_src + '?v=' + previewCacheBust, false)"
-                          class="w-full py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px]">⛶ Expand</button>
-                </div>
-
-                <div class="flex-1 flex flex-col justify-between gap-3 min-w-0">
-                  <div class="space-y-1.5">
-                    <div class="flex items-center justify-between text-xs mono text-slate-400">
-                      <span x-text="'SCENE #' + (idx + 1)"></span>
-                      <span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300" x-text="sc.bg_style"></span>
-                    </div>
-                    <p class="text-sm leading-relaxed text-slate-100" x-text="sc.narration_line"></p>
-                  </div>
-
-                  <div class="grid grid-cols-2 gap-2 text-xs">
-                    <template x-if="sc.actors && sc.actors.length">
-                      <label class="space-y-1">
-                        <span class="text-[11px] text-slate-400">Lead Anim</span>
-                        <select x-model="sc.actors[0].anim" @change="refreshSceneGif(idx)"
-                                class="w-full bg-slate-900 border border-white/10 rounded-lg px-2 py-1.5 text-xs">
-                          <option value="idle">idle</option>
-                          <option value="run">run</option>
-                          <option value="jolt">jolt</option>
-                          <option value="drive">drive</option>
-                          <option value="talk">talk</option>
-                          <option value="duck">duck</option>
-                          <option value="fall">fall</option>
-                        </select>
-                      </label>
-                    </template>
-                    <label class="space-y-1">
-                      <span class="text-[11px] text-slate-400">FX</span>
-                      <select x-model="sc.fx" @change="refreshSceneGif(idx)"
-                              class="w-full bg-slate-900 border border-white/10 rounded-lg px-2 py-1.5 text-xs">
-                        <option value="none">none</option>
-                        <option value="rain">rain</option>
-                        <option value="dust">dust</option>
-                        <option value="flash">flash</option>
-                      </select>
-                    </label>
-                    <label class="space-y-1 col-span-2">
-                      <span class="text-[11px] text-slate-400">Camera</span>
-                      <select x-model="sc.camera" @change="refreshSceneGif(idx)"
-                              class="w-full bg-slate-900 border border-white/10 rounded-lg px-2 py-1.5 text-xs">
-                        <option value="static">static</option>
-                        <option value="pan_left">pan_left</option>
-                        <option value="zoom_in">zoom_in</option>
-                      </select>
-                    </label>
-                  </div>
-                </div>
-              </div>
-            </template>
-          </div>
-        </section>
-
-        <div class="flex justify-end pt-2">
-          <button @click="renderPixelVideo()" class="btn-grad px-7 py-3 rounded-xl text-sm font-semibold text-white shadow-lg shadow-cyan-500/20">
-            🎬 Render Full 1080p60 Video →
-          </button>
-        </div>
-      </main>
-    </div>
   </template>
 
   <!-- ================= SCREEN 2.7: LOCKED CONCEPT ART (PASS 1 GATE) ================= -->
@@ -408,7 +250,7 @@
           <div class="flex flex-wrap items-center justify-between gap-2">
             <h2 class="text-sm font-semibold uppercase tracking-wider text-cyan-300">🎨 Locked Concept Art</h2>
             <span class="text-[11px] text-slate-400 mono"
-                  x-text="activeProject?.concept_art?.warning || 'DeepSeek visual bible → flux-1-schnell PNGs, reused for every beat'"></span>
+                  x-text="activeProject?.concept_art?.warning || 'DeepSeek visual bible → real AI pixel art (432×768 / 128×128 sprites, 64 colours, no dither)'"></span>
           </div>
           <p class="text-xs text-slate-400 leading-relaxed">
             Pass 1 reads the whole script once and locks the cast and the worlds. Every beat is then painted from
@@ -498,7 +340,6 @@
         <button @click="goHome()" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">← Home</button>
         <button @click="screen = 'script'" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">📝 Script</button>
         <button x-show="activeProject?.concept_art?.characters?.length" @click="screen = 'concept'" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">🎨 Concept</button>
-        <button x-show="activeProject?.choreography?.length" @click="screen = 'vetting'" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs">🎨 Vetting</button>
         <span class="font-semibold text-sm truncate max-w-xs" x-text="activeProject?.title"></span>
       </div>
       <div class="flex items-center gap-2">
@@ -673,7 +514,7 @@
 
   <!-- ================= MODALS (SETTINGS & TRENDS) ================= -->
   <div x-show="showSettings" class="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-    <div class="glass rounded-2xl p-6 max-w-md w-full space-y-4">
+    <div class="glass rounded-2xl p-6 max-w-md w-full space-y-4 max-h-[85vh] overflow-y-auto">
       <div class="flex items-center justify-between">
         <h3 class="font-semibold">Settings</h3>
         <button @click="showSettings = false" class="text-slate-400 hover:text-white">✕</button>
@@ -688,15 +529,24 @@
         <div class="flex items-center justify-between gap-2">
           <h4 class="text-xs font-semibold uppercase tracking-wider text-cyan-300">🎨 AI Pixel-Art Provider</h4>
           <span class="text-[11px] px-2 py-0.5 rounded-full mono"
-                :class="cfConfigured ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-200'"
-                x-text="cfConfigured ? 'Cloudflare flux-1-schnell' : (artStatus.default_provider === 'retro-diffusion' ? 'Retro-Diffusion rd-flow-64' : 'No provider')"></span>
+                :class="(colabConfigured || cfConfigured) ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-200'"
+                x-text="colabConfigured ? 'Colab GPU (Tier 0)' : (cfConfigured ? 'Cloudflare flux-1-schnell' : (artStatus.default_provider === 'hf-space' ? 'Pixel-art HF Space' : 'Pollinations flux'))"></span>
         </div>
         <p class="text-[11px] text-slate-500 leading-relaxed">
-          Optional: paste a free Cloudflare Workers AI Account ID + token for the primary
-          <span class="mono text-slate-400">flux-1-schnell</span> art path. Without them, beat frames are painted by
-          <span class="mono text-slate-400">Retro-Diffusion/rd-flow-64</span> on Hugging Face
-          (<span class="mono text-slate-400">PIXEL_ART_DISABLE_RETRO</span> turns it off). Photo/stock scraping is never used.
+          Every frame is real AI art in a 4-tier waterfall:
+          <span class="mono text-slate-400">Tier 0</span> an optional Colab GPU
+          (SDXL + pixel-art-xl LoRA), <span class="mono text-slate-400">Tier 1</span> a
+          pixel-art-trained Hugging Face Space, <span class="mono text-slate-400">Tier 2</span>
+          Cloudflare <span class="mono text-slate-400">flux-1-schnell</span> (steps 6), and
+          <span class="mono text-slate-400">Tier 3</span> keyless Pollinations flux. If every
+          available tier fails the build stops with a clear error. There is no procedural
+          drawing and no photo/stock scraping.
         </p>
+        <div class="space-y-1.5">
+          <label class="text-xs text-slate-400">Colab Pixel GPU URL (Optional)</label>
+          <input x-model="colabPixelInput" placeholder="https://xxxx.gradio.live" class="w-full bg-slate-900 border border-white/10 rounded-lg px-3 py-2 text-sm mono" />
+          <p class="text-[10px] text-slate-500">Paste the share URL printed by the Colab notebook's launch(share=True). Leave blank to keep the current setting (or skip Tier 0).</p>
+        </div>
         <div class="space-y-1.5">
           <label class="text-xs text-slate-400">Cloudflare Account ID</label>
           <input x-model="cfAccountInput" placeholder="023e105f4ecef8ad9ca31a8372d0c353" class="w-full bg-slate-900 border border-white/10 rounded-lg px-3 py-2 text-sm mono" />
@@ -743,15 +593,16 @@
         niches: [],
         voices: [],
         musicFiles: [],
-        castLibrary: {},
         selectedNiche: 'Mystery & Suspense',
         newNicheInput: '',
         apiKeySet: false,
         apiKeyInput: '',
         cfConfigured: false,
+        colabConfigured: false,
+        colabPixelInput: '',
         cfAccountInput: '',
         cfTokenInput: '',
-        artStatus: { cf_configured: false, gradio_fallback: true, default_provider: 'retro-diffusion' },
+        artStatus: { colab_configured: false, cf_configured: false, gradio_fallback: true, default_provider: 'hf-space', fallback_provider: 'pollinations' },
         showSettings: false,
         showTrends: false,
         expandModal: { show: false, title: '', src: '', isVideo: false },
@@ -770,8 +621,6 @@
           status: 'draft',
           final_video: '',
           style_bible: { seed: 42424, character_anchor: '', visual_anchor: '' },
-          sprite_bible: { palette: { name: 'Bubblegum 16' }, sprites: [] },
-          choreography: [],
           concept_art: {},
           scenes: [],
           tracks: {
@@ -829,9 +678,9 @@
           this.voices = data.voices;
           this.musicFiles = data.music_files;
           this.apiKeySet = data.api_key_set;
-          this.castLibrary = data.cast_library || {};
           this.cfConfigured = !!data.cf_configured;
-          this.artStatus = data.art_status || { cf_configured: this.cfConfigured, gradio_fallback: true, default_provider: 'retro-diffusion' };
+          this.colabConfigured = !!(data.colab_configured || (data.art_status || {}).colab_configured);
+          this.artStatus = data.art_status || { colab_configured: this.colabConfigured, cf_configured: this.cfConfigured, gradio_fallback: true, default_provider: 'hf-space' };
         },
 
         async goHome() {
@@ -851,17 +700,24 @@
         },
 
         async saveArtSettings() {
+          const payload = {};
+          if (this.cfAccountInput.trim()) payload.cf_account_id = this.cfAccountInput.trim();
+          if (this.cfTokenInput.trim()) payload.cf_api_token = this.cfTokenInput.trim();
+          if (this.colabPixelInput.trim()) payload.colab_pixel_url = this.colabPixelInput.trim();
           const d = await this.api('/api/settings', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ cf_account_id: this.cfAccountInput, cf_api_token: this.cfTokenInput })
+            body: JSON.stringify(payload)
           });
           this.cfConfigured = !!d.cf_configured;
+          this.colabConfigured = !!(d.colab_configured || (d.art_status || {}).colab_configured);
           this.artStatus = d.art_status || this.artStatus;
           this.showSettings = false;
-          this.notify(this.cfConfigured
-            ? 'Cloudflare flux-1-schnell is now the primary art provider.'
-            : 'Art settings saved — Retro-Diffusion rd-flow-64 remains the painting fallback.');
+          this.notify(this.colabConfigured
+            ? 'Colab GPU (Tier 0) is now the primary art provider; the HF Space, Cloudflare and Pollinations remain the fallbacks.'
+            : (this.cfConfigured
+              ? 'Cloudflare flux-1-schnell (Tier 2, steps 6) is now the primary art provider.'
+              : 'Art settings saved — the pixel-art HF Space stays Tier 1, Pollinations stays the keyless Tier 3.'));
         },
 
         async addNiche() {
@@ -890,13 +746,10 @@
         async openProject(pid) {
           this.activeProject = await this.api('/api/projects/' + pid);
           if (!this.activeProject.visual_mode) this.activeProject.visual_mode = 'pixel';
-          if (!this.activeProject.sprite_bible) this.activeProject.sprite_bible = { palette: { name: 'Bubblegum 16' }, sprites: [] };
-          if (!this.activeProject.choreography) this.activeProject.choreography = [];
           if (!this.activeProject.concept_art) this.activeProject.concept_art = {};
           this.topicInput = this.activeProject.topic || '';
           if (this.activeProject.tracks?.v1?.length) this.screen = 'editor';
           else if (this.activeProject.concept_art?.characters?.length) this.screen = 'concept';
-          else if (this.activeProject.choreography?.length) this.screen = 'vetting';
           else this.screen = 'script';
         },
 
@@ -980,66 +833,6 @@
           }, 800);
         },
 
-        async approveAndVet() {
-          if (!this.activeProject.script.trim()) return this.notify('Script is empty!', 'error');
-          this.loading = true; this.progressPct = 0; this.loadingMsg = 'Designing pixel cast & animated storyboards...';
-          const poller = this.startProgressPoll(this.activeProject.id);
-          try {
-            this.activeProject = await this.api(`/api/projects/${this.activeProject.id}/generate_cast`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                script: this.activeProject.script,
-                voice: this.activeProject.voice,
-                title: this.activeProject.title
-              })
-            });
-            this.previewCacheBust = Date.now();
-            this.screen = 'vetting';
-            this.notify('Cast & scene GIFs ready for vetting!');
-          } finally {
-            clearInterval(poller);
-            this.loading = false;
-          }
-        },
-
-        async redrawSprite(sp) {
-          this.loading = true; this.progressPct = 0; this.loadingMsg = `Redrawing ${sp.name || sp.sprite_id}...`;
-          try {
-            this.activeProject = await this.api(`/api/projects/${this.activeProject.id}/redraw_sprite`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ sprite_id: sp.sprite_id, edit_note: sp.edit_note || '' })
-            });
-            this.previewCacheBust = Date.now();
-            this.notify(`Redrew ${sp.name || sp.sprite_id}!`);
-          } finally { this.loading = false; }
-        },
-
-        async saveToCastLibrary(sp) {
-          await this.api('/api/cast/save', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sprite: sp, palette: this.activeProject.sprite_bible?.palette })
-          });
-          sp.vetted = true;
-          sp.from_library = true;
-          await this.saveCurrent();
-          this.notify(`Saved "${sp.name || sp.sprite_id}" to permanent Cast Library!`);
-        },
-
-        async refreshSceneGif(idx) {
-          const sc = this.activeProject.choreography[idx];
-          if (!sc) return;
-          const d = await this.api(`/api/projects/${this.activeProject.id}/refresh_scene_gif`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ scene_idx: idx, scene: sc })
-          });
-          sc.gif_src = d.gif_src;
-          this.previewCacheBust = Date.now();
-        },
-
         async planConceptArt(force = false) {
           if (!this.activeProject.script.trim()) return this.notify('Script is empty!', 'error');
           this.loading = true; this.progressPct = 0;
@@ -1076,28 +869,6 @@
             this.previewCacheBust = Date.now();
             this.notify(`${asset.name || asset.id} repainted — beats re-choreographed.`);
           } finally { this.loading = false; }
-        },
-
-        async renderPixelVideo() {
-          this.loading = true; this.progressPct = 0; this.loadingMsg = 'Rendering 1080p60 pixel video...';
-          const poller = this.startProgressPoll(this.activeProject.id);
-          try {
-            this.activeProject = await this.api(`/api/projects/${this.activeProject.id}/render_pixel_video`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                choreography: this.activeProject.choreography,
-                voice: this.activeProject.voice,
-                title: this.activeProject.title
-              })
-            });
-            this.previewCacheBust = Date.now();
-            this.screen = 'editor';
-            this.notify('1080p60 Pixel Video rendered!');
-          } finally {
-            clearInterval(poller);
-            this.loading = false;
-          }
         },
 
         openExpand(title, src, isVideo = false) {

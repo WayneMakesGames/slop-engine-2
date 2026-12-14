@@ -333,9 +333,11 @@ def _restage(lines: list[dict], styled: list[dict]) -> list[dict]:
     return out
 
 
-BEAT_PROMPT = """You are a Shorts director storyboarding a dark, cinematic pixel-art video
-(Dead Cells / Blasphemous look: realistic proportions, chiaroscuro rim light, crisp hand-pixeled
-frames - never chibi or cartoon).
+BEAT_PROMPT = """You are a Shorts director storyboarding a dark, cinematic pixel-art video.
+ART DIRECTION (must be implicit in every scene_prompt): high-detail 32-bit pixel art, Dead Cells
+and Octopath Traveler style, realistic human anatomy and expressive faces, detailed clothing
+folds, dramatic chiaroscuro rim lighting, rich hue-shifted shading, NOT minecraft, NOT voxel, NOT
+blocky, NOT chibi, no text.
 PASS 2: reread the spoken script below together with the LOCKED concept bible (already painted).
 Split the script into narration beats. A beat is EXACTLY ONE sentence (or one clause) copied
 verbatim from the script, in order: joining every narration_line with a space must reproduce the
@@ -373,8 +375,8 @@ For every beat choose:
 
 Stage every sentence literally on screen and vary the shots so consecutive beats never look
 identical. Keep the camera calm: slow push-ins, slow pull-outs and slow pans only, and reserve
-"shake" for a single genuine impact beat. The art carries the drama - no speed lines, no
-punch-ins, no stacked effects.
+"micro_shake" for a single genuine impact beat (2px, 0.2 s). The art carries the drama - no speed
+lines, no punch-ins, no stacked effects.
 
 Script:
 \"\"\"{script}\"\"\"
@@ -459,13 +461,14 @@ def _plan_beats(script: str, raw_beats=None, concept=None) -> list[dict]:
     return cleaned
 
 
-CONCEPT_PROMPT = """You are the art director of a dark, cinematic pixel-art Shorts channel
-(Dead Cells / Blasphemous look). Read the ENTIRE spoken script once and design the persistent
-cast and world so every shot of the video looks like the same production.
+CONCEPT_PROMPT = """You are the art director of a dark, cinematic pixel-art Shorts channel.
+Read the ENTIRE spoken script once and design the persistent cast and world so every shot of the
+video looks like the same production.
 
-Art direction for every visual_dna: realistic human proportions, dramatic chiaroscuro rim
-lighting, rich hue-shifted shading, atmospheric dark environments, crisp hand-pixeled look.
-No chibi, no cartoon proportions, no flat pastel palette.
+ART DIRECTION for every visual_dna: high-detail 32-bit pixel art, Dead Cells and Octopath
+Traveler style, realistic human anatomy and expressive faces, detailed clothing folds,
+dramatic chiaroscuro rim lighting, rich hue-shifted shading, NOT minecraft, NOT voxel, NOT
+blocky, NOT chibi, no text. No flat pastel palette.
 
 Title: {title}
 Niche: {niche}
@@ -526,7 +529,8 @@ def _heuristic_concept(project: dict, script: str) -> dict:
             "id": "char_1", "name": "the narrator",
             "visual_dna": ("a sharp-eyed narrator in their late twenties wearing a weathered "
                            "hooded teal coat over a cream shirt, short dark hair, haggard "
-                           "expressive face, chiaroscuro rim light, realistic proportions"),
+                           "expressive face, detailed clothing folds, chiaroscuro rim light, "
+                           "realistic human anatomy"),
             "seed": 1001,
         }],
         "environments": [{"id": "env_1", "name": env_name, "visual_dna": env_dna, "seed": 2001}],
@@ -658,16 +662,19 @@ def _paint_concept_asset(pid: str, asset: dict, kind: str, draft: bool = False) 
     prompt = _concept_prompt(
         asset if is_char else None,
         None if is_char else asset,
-        extra=("Full-body character turnaround reference, faces the camera, plain backdrop."
+        extra=("Full-body character reference, the entire figure from head to toe, standing and "
+               "facing the camera, centered, plain dark backdrop."
                if is_char else
                "Wide establishing shot of the empty location, no people, no characters."),
     )
     res = pixel_engine.generate_pixel_art(prompt, _art_seed(asset.get("seed")), out_png,
-                                         prefer_local=draft, sprite=is_char)
+                                         is_sprite=is_char,
+                                         prefer_tier=3 if draft else None)
     if not res.get("ok"):
         # One retry with a nudged seed: the locked DNA keeps the design identical.
         res = pixel_engine.generate_pixel_art(prompt, _art_seed(asset.get("seed"), 3), out_png,
-                                              prefer_local=draft, sprite=is_char)
+                                              is_sprite=is_char,
+                                              prefer_tier=3 if draft else None)
     asset["rev"] = int(asset.get("rev") or 0) + 1
     if res.get("ok") and os.path.exists(out_png):
         asset["image_src"] = f"/projects/{pid}/concept/{asset['id']}.png?v={asset['rev']}"
@@ -675,23 +682,25 @@ def _paint_concept_asset(pid: str, asset: dict, kind: str, draft: bool = False) 
     else:
         asset["art_error"] = res.get("error", "pixel art failed")
     asset["art_provider"] = res.get("provider", "")
+    asset["art_backend"] = res.get("backend", "")
+    asset["art_tier"] = res.get("tier", -1)
     return asset
 
 
 def _render_beat_clips(pid: str, beats: list[dict], durs: list[float], media_dir: str,
-                       concept: dict, hero_frames: dict | None = None,
+                       concept: dict,
                        pct_base: int = 20, pct_span: int = 65,
                        draft: bool = False) -> list[dict]:
     """Threaded: paint each beat from the locked DNA, then add the camera move.
 
     Beat frame = character.visual_dna + environment.visual_dna + that sentence's
     literal scene_prompt, painted with the character's seed so the cast stays
-    visually identical for the whole video.
+    visually identical for the whole video. If every AI tier fails the build stops
+    with the provider error; there is no code-drawn or stock fallback.
     """
     total = len(beats)
     ordered: list[dict | None] = [None] * total
     done_count = 0
-    hero_frames = hero_frames or {}
     chars = {c["id"]: c for c in concept["characters"]}
     envs = {e["id"]: e for e in concept["environments"]}
     beat_dir = os.path.join("projects", pid, "beats")
@@ -704,15 +713,9 @@ def _render_beat_clips(pid: str, beats: list[dict], durs: list[float], media_dir
         prompt = _concept_prompt(char, env, scene)
         art_png = os.path.join(beat_dir, f"art_{idx}.png")
         art = pixel_engine.generate_pixel_art(prompt, _art_seed(char.get("seed"), idx), art_png,
-                                              prefer_local=draft)
+                                              prefer_tier=3 if draft else None)
         if not art.get("ok"):
-            # Keep the video renderable if every provider hiccups: reuse the locked concept art.
-            hero = hero_frames.get(char["id"])
-            if hero and os.path.exists(hero):
-                shutil.copyfile(hero, art_png)
-                art = {"ok": True, "provider": "concept-fallback", "path": art_png}
-            else:
-                raise HTTPException(status_code=502, detail=art.get("error") or "pixel art failed")
+            raise HTTPException(status_code=502, detail=art.get("error") or "pixel art failed")
         clip = pixel_engine.render_beat_clip_from_art(
             art_png, beat.get("camera"), durs[idx],
             os.path.join(media_dir, f"clip_{idx}.mp4"), idx, fast=draft,
@@ -742,6 +745,8 @@ def _render_beat_clips(pid: str, beats: list[dict], durs: list[float], media_dir
                 "character_id": char["id"],
                 "environment_id": env["id"],
                 "art_provider": art.get("provider", ""),
+                "art_backend": art.get("backend", ""),
+                "art_tier": art.get("tier", -1),
             }
             with _PROGRESS_LOCK:
                 done_count += 1
@@ -812,19 +817,46 @@ def plan_concept_art_for(project: dict, force: bool = False,
     else:
         concept = _normalize_concept(existing)
 
+    # A very short script is a single moment: one character and one world is the
+    # honest minimum, and it keeps a 1-sentence smoke render to three real AI
+    # frames instead of a needless 4-6 card bible.
+    if len(_norm_words(script)) < 12:
+        concept["characters"] = concept["characters"][:1]
+        concept["environments"] = concept["environments"][:1]
+
     assets = [("character", a) for a in concept["characters"]] + \
              [("environment", a) for a in concept["environments"]]
-    errors = []
-    for idx, (kind, asset) in enumerate(assets):
+    pending = []
+    for kind, asset in assets:
         out_png = os.path.join(_concept_dir(pid), f"{asset['id']}.png")
         if not force and os.path.exists(out_png) and asset.get("image_src"):
             continue
-        set_progress(pid, pct_base + int(pct_span * idx / max(1, len(assets))),
-                     f"Painting concept art: {asset.get('name') or asset['id']}...")
-        _paint_concept_asset(pid, asset, kind, draft=draft)
-        if asset.get("art_error"):
-            errors.append(f"{asset['id']}: {asset['art_error']}")
-        save_project(project)
+        pending.append((kind, asset))
+    errors = []
+    done = 0
+
+    def _paint_job(kind: str, asset: dict):
+        try:
+            _paint_concept_asset(pid, asset, kind, draft=draft)
+            return kind, asset, ""
+        except Exception as e:
+            traceback.print_exc()
+            return kind, asset, repr(e)
+
+    # Paint concept cards concurrently: independent files, and a 3-worker pool keeps
+    # a full bible to roughly one provider round-trip instead of one per card.
+    if pending:
+        with ThreadPoolExecutor(max_workers=min(3, len(pending))) as ex:
+            futures = [ex.submit(_paint_job, kind, asset) for kind, asset in pending]
+            for fut in as_completed(futures):
+                kind, asset, err = fut.result()
+                if err:
+                    errors.append(f"{asset.get('id')}: {err}")
+                elif asset.get("art_error"):
+                    errors.append(f"{asset['id']}: {asset['art_error']}")
+                done += 1
+                set_progress(pid, pct_base + int(pct_span * done / max(1, len(pending))),
+                             f"Painted concept art {done}/{len(pending)}...")
     project["concept_art"] = concept
     if errors:
         concept["warning"] = " | ".join(errors)[:600]
@@ -900,10 +932,10 @@ def api_bootstrap():
         "niches": load_niches(),
         "api_key_set": bool(os.getenv("DEEPSEEK_API_KEY", "").strip()),
         "cf_configured": art_status["cf_configured"],
+        "colab_configured": art_status["colab_configured"],
         "art_status": art_status,
         "music_files": music_files,
         "voices": tts_engine.VOICES,
-        "cast_library": pixel_engine.load_cast_library(),
         "palettes": list(pixel_engine.PALETTES.keys()),
     }
 
@@ -911,6 +943,7 @@ def api_bootstrap():
 class SettingsReq(BaseModel):
     api_key: str | None = None
     new_niche: str | None = None
+    colab_pixel_url: str | None = None
     cf_account_id: str | None = None
     cf_api_token: str | None = None
 
@@ -921,6 +954,8 @@ def api_settings(req: SettingsReq):
         open(".env", "w").close()
     if req.api_key is not None:
         set_key(".env", "DEEPSEEK_API_KEY", req.api_key.strip())
+    if req.colab_pixel_url is not None:
+        set_key(".env", "COLAB_PIXEL_URL", req.colab_pixel_url.strip())
     if req.cf_account_id is not None:
         set_key(".env", "CF_ACCOUNT_ID", req.cf_account_id.strip())
     if req.cf_api_token is not None:
@@ -939,6 +974,7 @@ def api_settings(req: SettingsReq):
         "niches": load_niches(),
         "api_key_set": bool(os.getenv("DEEPSEEK_API_KEY", "").strip()),
         "cf_configured": art_status["cf_configured"],
+        "colab_configured": art_status["colab_configured"],
         "art_status": art_status,
     }
 
@@ -976,14 +1012,10 @@ def api_create_project(req: NewProjectReq):
         "style_bible": {
             "seed": random.randint(10000, 99999),
             "character_anchor": "",
-            "visual_anchor": "Dead Cells / Blasphemous pixel art, realistic proportions, "
-                             "chiaroscuro rim lighting, crisp hand-pixeled look, 9:16 vertical",
+            "visual_anchor": "Dead Cells / Octopath Traveler pixel art, realistic human anatomy, "
+                             "expressive faces, chiaroscuro rim lighting, crisp hand-pixeled look, "
+                             "9:16 vertical",
         },
-        "sprite_bible": {
-            "palette": dict(pixel_engine.BUBBLEGUM_PALETTE),
-            "sprites": [],
-        },
-        "choreography": [],
         "beats": [],
         "concept_art": {},
         "scenes": [],
@@ -1065,7 +1097,7 @@ VERIFIED REAL-WORLD FACTS (You MUST ground claims in these facts; zero sci-fi or
 
 Write a captivating 120-145 word spoken Shorts story (~45-55 seconds), told as 8-12
 one-sentence narration beats. Keep every sentence filmable as a single dark, cinematic
-Dead Cells-style pixel-art frame (realistic human proportions, chiaroscuro rim light):
+Dead Cells-style pixel-art frame (realistic human anatomy, chiaroscuro rim light):
 concrete places, visible actions, real objects.
 
 Return ONLY valid JSON:
@@ -1075,7 +1107,7 @@ Return ONLY valid JSON:
   "style_bible": {{
     "seed": {project['style_bible'].get('seed', 42424)},
     "character_anchor": "consistent recurring subject/era visual description",
-    "visual_anchor": "Dead Cells-style cinematic pixel art, realistic proportions, "
+    "visual_anchor": "Dead Cells-style cinematic pixel art, realistic human anatomy, "
                      "chiaroscuro rim lighting, crisp hand-pixeled look, 9:16 vertical"
   }},
   "scenes": [
@@ -1134,9 +1166,8 @@ Return ONLY valid JSON:
     project["style_bible"] = data.get("style_bible", project["style_bible"])
     project["scenes"] = data.get("scenes", [])
     if new_script != old_script:
-        # New narration invalidates the locked cast/world and the previous choreography.
+        # New narration invalidates the locked cast/world bible.
         project["concept_art"] = {}
-        project["choreography"] = []
     # Deterministic first pass with the locked ids; build_media re-reads the script with
     # DeepSeek (Pass 2) once the concept art is painted.
     project["beats"] = _plan_beats(new_script, project.get("beats"),
@@ -1167,298 +1198,12 @@ class BuildMediaReq(BaseModel):
     voice: str
     title: str | None = None
     visual_mode: str | None = None
-    draft: bool = False          # instant offline pixel art + fast encode (CI / quick preview)
+    draft: bool = False          # fast preview: Pollinations-tier art + fast encode (CI)
 
-
-@app.post("/api/projects/{pid}/generate_cast")
-async def api_generate_cast(pid: str, req: BuildMediaReq):
-    try:
-        async with render_lock(pid):
-            return await _generate_cast_locked(pid, req)
-    except HTTPException:
-        raise
-    except Exception:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=traceback.format_exc())
-
-
-async def _generate_cast_locked(pid: str, req: BuildMediaReq):
-    project = load_project(pid)
-    client = get_client()
-    script_text = req.script.strip()
-    if not script_text:
-        raise HTTPException(status_code=400, detail="Script cannot be empty.")
-
-    if req.title:
-        project["title"] = req.title.strip()
-    project["script"] = script_text
-    project["voice"] = req.voice
-    project["visual_mode"] = "pixel"
-
-    set_progress(pid, 10, "Designing pixel cast & scene choreography...")
-    cast_lib = pixel_engine.load_cast_library()
-    saved_cast_summary = [
-        {"sprite_id": sid, "name": sp.get("name", sid), "kind": sp.get("kind", "human"), "traits": sp.get("traits", {})}
-        for sid, sp in cast_lib.items()
-    ]
-
-    choreo_prompt = f"""You are a storyboard director for a dark, cinematic pixel-art Shorts channel
-(Dead Cells / Blasphemous look: realistic human proportions, dramatic chiaroscuro rim lighting,
-atmospheric dark environments, crisp hand-pixeled sprites - never chibi, never cartoon).
-Split this EXACT narration script verbatim into 6 to 8 scenes (do NOT alter or drop a single word).
-STRICT PALETTE LOCK for the procedural 64x64 sprites: every color in sprites, sky_hex, and
-ground_hex MUST come from the exact Aseprite Bubblegum 16 palette:
-{json.dumps(pixel_engine.BUBBLEGUM_16)}
-(Use "#16171a" for outlines and "#fafdff" for highlights/eyes.)
-Reuse any matching characters from Saved Cast Library by keeping their exact sprite_id, or design new readable 64x64 sprites for a 270x480 scene canvas.
-Direct the camera calmly: slow push-ins, slow pans and holds only. No speed lines, no shake, no punch-ins.
-
-Saved Cast Library:
-{json.dumps(saved_cast_summary)}
-
-Script:
-\"\"\"{script_text}\"\"\"
-
-Return ONLY valid JSON:
-{{
-  "palette_name": "Bubblegum 16",
-  "sprites": [
-    {{
-      "sprite_id": "snake_case_id",
-      "name": "Readable Name",
-      "kind": "human|animal|vehicle|prop",
-      "colors": {{"primary": "#ff2674", "secondary": "#234975", "skin_or_detail": "#ff80a4", "accent": "#ffd100"}},
-      "traits": {{"hat": "none|fedora|cap|helmet|cowboy", "hair": "short|long|bald", "glasses": "none|sunglasses|round", "held_item": "none|flashlight|briefcase|clipboard", "vehicle_type": "car|truck|police|helicopter", "siren": false, "headlights": true, "species": "optional animal", "prop_type": "optional prop"}}
-    }}
-  ],
-  "choreography": [
-    {{
-      "narration_line": "exact verbatim sentence(s) from script",
-      "bg_style": "night_road|pine_woods|diner|city|lab|ocean",
-      "sky_hex": "#430067",
-      "ground_hex": "#234975",
-      "actors": [
-        {{"sprite_id": "matching_id", "anim": "idle|run|jolt|drive|talk|duck|fall", "x_start": 0.25, "x_end": 0.65, "y": 0.72, "scale": 2, "flip": false}}
-      ],
-      "fx": "rain|dust|flash|none",
-      "camera": "static|pan_left|zoom_in"
-    }}
-  ]
-}}"""
-
-    res = await asyncio.to_thread(
-        client.chat.completions.create,
-        model="deepseek-chat",
-        messages=[{"role": "user", "content": choreo_prompt}],
-        response_format={"type": "json_object"},
-    )
-    data = json.loads(res.choices[0].message.content)
-    palette = pixel_engine.resolve_palette("Bubblegum 16")
-
-    def _lock_sprite_colors(sp_dict: dict):
-        cols = sp_dict.get("colors") if isinstance(sp_dict.get("colors"), dict) else {}
-        sp_dict["colors"] = {
-            "primary": pixel_engine.snap_hex_to_bubblegum(cols.get("primary", "#ff2674"), "#ff2674"),
-            "secondary": pixel_engine.snap_hex_to_bubblegum(cols.get("secondary", "#234975"), "#234975"),
-            "skin_or_detail": pixel_engine.snap_hex_to_bubblegum(cols.get("skin_or_detail", "#ff80a4"), "#ff80a4"),
-            "accent": pixel_engine.snap_hex_to_bubblegum(cols.get("accent", "#ffd100"), "#ffd100"),
-        }
-
-    raw_sprites = data.get("sprites", [])
-    sprites = []
-    sprite_map = {}
-    for sp in raw_sprites:
-        sid = str(sp.get("sprite_id", "")).strip()
-        if not sid:
-            continue
-        if sid in cast_lib:
-            merged = dict(cast_lib[sid])
-            merged["vetted"] = True
-            merged["from_library"] = True
-        else:
-            merged = dict(sp)
-            merged["vetted"] = False
-            merged["from_library"] = False
-        _lock_sprite_colors(merged)
-        merged["edit_note"] = ""
-        merged["preview_src"] = f"/projects/{pid}/preview/sprite_{sid}.png"
-        sprites.append(merged)
-        sprite_map[sid] = merged
-
-    choreography = data.get("choreography", [])
-    for sc in choreography:
-        sc["sky_hex"] = pixel_engine.snap_hex_to_bubblegum(sc.get("sky_hex", "#430067"), "#430067")
-        sc["ground_hex"] = pixel_engine.snap_hex_to_bubblegum(sc.get("ground_hex", "#234975"), "#234975")
-    if not choreography:
-        choreography = [{
-            "narration_line": script_text,
-            "bg_style": "night_road",
-            "sky_hex": palette["sky_bot"],
-            "ground_hex": palette["ground_top"],
-            "actors": [{"sprite_id": sprites[0]["sprite_id"], "anim": "idle", "x_start": 0.5, "x_end": 0.5, "y": 0.72, "scale": 2, "flip": False}] if sprites else [],
-            "fx": "none",
-            "camera": "static",
-        }]
-
-    preview_dir = os.path.join("projects", pid, "preview")
-    os.makedirs(preview_dir, exist_ok=True)
-
-    set_progress(pid, 40, "Rendering sprite previews...")
-    for sp in sprites:
-        out_png = os.path.join(preview_dir, f"sprite_{sp['sprite_id']}.png")
-        await asyncio.to_thread(pixel_engine.render_sprite_preview, sp, palette, out_png, 4)
-
-    total_sc = len(choreography)
-    set_progress(pid, 55, f"Rendering scene GIF 0/{total_sc}...")
-
-    def _render_all_gifs():
-        done = 0
-        def _gif_job(idx: int, sc: dict):
-            gif_path = os.path.join(preview_dir, f"scene_{idx}.gif")
-            pixel_engine.render_scene_gif(sc, sprite_map, palette, gif_path)
-            return idx
-
-        with ThreadPoolExecutor(max_workers=3) as ex:
-            futs = [ex.submit(_gif_job, idx, sc) for idx, sc in enumerate(choreography)]
-            for fut in as_completed(futs):
-                idx = fut.result()
-                choreography[idx]["gif_src"] = f"/projects/{pid}/preview/scene_{idx}.gif"
-                with _PROGRESS_LOCK:
-                    done += 1
-                    pct = 55 + int(40 * done / max(1, total_sc))
-                    PROGRESS[pid] = {"pct": pct, "step": f"Rendering scene GIF {done}/{total_sc}..."}
-
-    await asyncio.to_thread(_render_all_gifs)
-
-    project["sprite_bible"] = {"palette": palette, "sprites": sprites}
-    project["choreography"] = choreography
-    project["scenes"] = [
-        {"narration_line": sc.get("narration_line", ""), "visual_prompt": f"Pixel scene: {sc.get('bg_style', '')}", "is_hero": idx < 2}
-        for idx, sc in enumerate(choreography)
-    ]
-    save_project(project)
-    set_progress(pid, 100, "Done!")
-    return project
-
-
-class RedrawSpriteReq(BaseModel):
-    sprite_id: str
-    edit_note: str = ""
-
-
-@app.post("/api/projects/{pid}/redraw_sprite")
-async def api_redraw_sprite(pid: str, req: RedrawSpriteReq):
-    project = load_project(pid)
-    client = get_client()
-    sb = project.get("sprite_bible", {})
-    palette = pixel_engine.resolve_palette(sb.get("palette"))
-    sprites = sb.get("sprites", [])
-    target_idx = next((i for i, s in enumerate(sprites) if s.get("sprite_id") == req.sprite_id), None)
-    if target_idx is None:
-        raise HTTPException(status_code=404, detail=f"Sprite {req.sprite_id} not found")
-
-    old_sprite = sprites[target_idx]
-    redraw_prompt = f"""Update this 64x64 pixel sprite definition to apply the artist's edit note while keeping the same sprite_id and strictly locking all colors to Aseprite Bubblegum 16:
-{json.dumps(pixel_engine.BUBBLEGUM_16)}
-
-Current Sprite JSON:
-{json.dumps(old_sprite)}
-
-Artist Edit Note: "{req.edit_note or 'Refine silhouette, colors, and readability'}"
-
-Return ONLY valid JSON for the single updated sprite with keys: sprite_id, name, kind (human|animal|vehicle|prop), colors (primary, secondary, skin_or_detail, accent — strictly Bubblegum 16 hexes), traits (hat, hair, glasses, held_item, vehicle_type, siren, headlights, species, prop_type)."""
-
-    res = await asyncio.to_thread(
-        client.chat.completions.create,
-        model="deepseek-chat",
-        messages=[{"role": "user", "content": redraw_prompt}],
-        response_format={"type": "json_object"},
-    )
-    updated = json.loads(res.choices[0].message.content)
-    cols = updated.get("colors") if isinstance(updated.get("colors"), dict) else {}
-    updated["colors"] = {
-        "primary": pixel_engine.snap_hex_to_bubblegum(cols.get("primary", "#ff2674"), "#ff2674"),
-        "secondary": pixel_engine.snap_hex_to_bubblegum(cols.get("secondary", "#234975"), "#234975"),
-        "skin_or_detail": pixel_engine.snap_hex_to_bubblegum(cols.get("skin_or_detail", "#ff80a4"), "#ff80a4"),
-        "accent": pixel_engine.snap_hex_to_bubblegum(cols.get("accent", "#ffd100"), "#ffd100"),
-    }
-    updated["sprite_id"] = req.sprite_id
-    updated["vetted"] = False
-    updated["edit_note"] = req.edit_note
-    updated["preview_src"] = f"/projects/{pid}/preview/sprite_{req.sprite_id}.png"
-    sprites[target_idx] = updated
-
-    preview_dir = os.path.join("projects", pid, "preview")
-    os.makedirs(preview_dir, exist_ok=True)
-    await asyncio.to_thread(
-        pixel_engine.render_sprite_preview,
-        updated,
-        palette,
-        os.path.join(preview_dir, f"sprite_{req.sprite_id}.png"),
-        4,
-    )
-
-    sprite_map = {s["sprite_id"]: s for s in sprites if s.get("sprite_id")}
-    choreography = project.get("choreography", [])
-    for idx, sc in enumerate(choreography):
-        actor_ids = {a.get("sprite_id") for a in sc.get("actors", [])}
-        if req.sprite_id in actor_ids:
-            gif_path = os.path.join(preview_dir, f"scene_{idx}.gif")
-            await asyncio.to_thread(pixel_engine.render_scene_gif, sc, sprite_map, palette, gif_path)
-            sc["gif_src"] = f"/projects/{pid}/preview/scene_{idx}.gif"
-
-    project["sprite_bible"]["sprites"] = sprites
-    save_project(project)
-    return project
-
-
-class RefreshSceneGifReq(BaseModel):
-    scene_idx: int
-    scene: dict
-
-
-@app.post("/api/projects/{pid}/refresh_scene_gif")
-async def api_refresh_scene_gif(pid: str, req: RefreshSceneGifReq):
-    project = load_project(pid)
-    choreo = project.get("choreography", [])
-    if req.scene_idx < 0 or req.scene_idx >= len(choreo):
-        raise HTTPException(status_code=404, detail="Scene index out of range")
-    choreo[req.scene_idx] = req.scene
-    sb = project.get("sprite_bible", {})
-    palette = pixel_engine.resolve_palette(sb.get("palette"))
-    sprite_map = {s["sprite_id"]: s for s in sb.get("sprites", []) if s.get("sprite_id")}
-    preview_dir = os.path.join("projects", pid, "preview")
-    gif_path = os.path.join(preview_dir, f"scene_{req.scene_idx}.gif")
-    await asyncio.to_thread(pixel_engine.render_scene_gif, req.scene, sprite_map, palette, gif_path)
-    choreo[req.scene_idx]["gif_src"] = f"/projects/{pid}/preview/scene_{req.scene_idx}.gif"
-    save_project(project)
-    return {"ok": True, "gif_src": choreo[req.scene_idx]["gif_src"]}
-
-
-class SaveCastReq(BaseModel):
-    sprite: dict | None = None
-    palette: dict | None = None
-    pid: str | None = None
-    sprite_id: str | None = None
-
-
-@app.post("/api/cast/save")
-def api_save_cast(req: SaveCastReq):
-    sprite_def = req.sprite
-    palette = req.palette
-    if sprite_def is None and req.pid and req.sprite_id:
-        proj = load_project(req.pid)
-        sb = proj.get("sprite_bible", {})
-        palette = palette or sb.get("palette")
-        sprite_def = next((s for s in sb.get("sprites", []) if s.get("sprite_id") == req.sprite_id), None)
-    if not sprite_def or not sprite_def.get("sprite_id"):
-        raise HTTPException(status_code=400, detail="Valid sprite definition is required.")
-    lib = pixel_engine.save_to_cast_library(sprite_def, palette=palette)
-    return {"ok": True, "cast_library": lib}
 
 class ConceptArtReq(BaseModel):
     force: bool = False
-    draft: bool = False          # paint the deterministic offline draft frame instead of a provider
+    draft: bool = False          # fast preview: start at the keyless Pollinations tier
 
 
 @app.post("/api/projects/{pid}/plan_concept_art")
@@ -1489,7 +1234,7 @@ class RegenerateConceptReq(BaseModel):
 
 @app.post("/api/projects/{pid}/concept_art/regenerate")
 async def api_regenerate_concept(pid: str, req: RegenerateConceptReq):
-    """Repaint ONE locked asset (per-card Regenerate) and re-choreograph the beats."""
+    """Repaint ONE locked AI asset (per-card Regenerate) and re-plan the beats."""
     try:
         async with render_lock(pid):
             project = load_project(pid)
@@ -1521,16 +1266,9 @@ async def api_regenerate_concept(pid: str, req: RegenerateConceptReq):
 
 
 class RenderPixelReq(BaseModel):
-    choreography: list[dict] | None = None
     voice: str | None = None
     title: str | None = None
     draft: bool = False
-
-
-@app.post("/api/projects/{pid}/render_pixel_video")
-async def api_render_pixel_video(pid: str, req: RenderPixelReq | None = None):
-    async with render_lock(pid):
-        return await _render_pixel_video_locked(pid, req)
 
 
 async def _render_pixel_video_locked(pid: str, req: RenderPixelReq | None = None):
@@ -1552,21 +1290,10 @@ async def _render_pixel_video_locked(pid: str, req: RenderPixelReq | None = None
     set_progress(pid, 6, "Pass 1: designing the locked cast & worlds (concept art)...")
     project = await asyncio.to_thread(plan_concept_art_for, project, False, 7, 8, draft)
     concept = _normalize_concept(project.get("concept_art"))
-    hero_frames = {
-        str(c["id"]): os.path.join("projects", pid, "concept", f"{c['id']}.png")
-        for c in concept["characters"]
-    }
 
     # ---- Pass 2: reread the script WITH the locked bible -> literal sentence beats ----
     set_progress(pid, 12, "Pass 2: rereading the script against the locked concept art...")
-    raw_beats = project.get("beats") or []
-    if req and req.choreography:
-        # The vetting screen may re-group the storyboard: keep its sentence splits,
-        # then let the beat planner re-choreograph them against the locked ids.
-        project["choreography"] = req.choreography
-        raw_beats = [{"narration_line": str(c.get("narration_line", "")).strip()}
-                     for c in req.choreography if isinstance(c, dict)]
-    beats = _plan_beats(script_text, raw_beats, concept)
+    beats = _plan_beats(script_text, project.get("beats") or [], concept)
     try:
         staged = await asyncio.to_thread(_request_beats, get_client(), script_text, concept)
         if staged:
@@ -1601,7 +1328,7 @@ async def _render_pixel_video_locked(pid: str, req: RenderPixelReq | None = None
     beat_durs = _beat_durations(beats, tts_res.get("words"), tts_res["duration"])
     set_progress(pid, 20, f"Painting beat 0/{len(beats)} (AI pixel art)...")
     project["tracks"]["v1"] = await asyncio.to_thread(
-        _render_beat_clips, pid, beats, beat_durs, media_dir, concept, hero_frames,
+        _render_beat_clips, pid, beats, beat_durs, media_dir, concept,
         20, 65, draft,
     )
     out_mp4 = os.path.join(ep_dir, "final.mp4")
@@ -1615,6 +1342,7 @@ async def _render_pixel_video_locked(pid: str, req: RenderPixelReq | None = None
     save_project(project)
     set_progress(pid, 100, "Done!")
     return project
+
 
 
 @app.post("/api/projects/{pid}/build_media")
@@ -1644,7 +1372,7 @@ async def _build_media_locked(pid: str, req: BuildMediaReq):
     save_project(project)
     set_progress(pid, 5, "Pixel mode: planning narration-synced beats (Dead Cells style)...")
     # Already inside render_lock(pid): call the unlocked implementation, not the wrapper.
-    # Beats (not the optional cast storyboard) drive V1, so build_media needs no GIF pass.
+    # Beats drive V1; there is no procedural cast/storyboard pass any more.
     return await _render_pixel_video_locked(
         pid, RenderPixelReq(voice=req.voice, title=req.title, draft=req.draft)
     )
@@ -1870,10 +1598,6 @@ async def _mend_and_render_locked(pid: str):
         set_progress(pid, 14, "Pass 1: rebuilding the locked cast & worlds...")
         project = await asyncio.to_thread(plan_concept_art_for, project, False, 14, 6, draft)
         concept = _normalize_concept(project.get("concept_art"))
-    hero_frames = {
-        str(c["id"]): os.path.join("projects", pid, "concept", f"{c['id']}.png")
-        for c in concept.get("characters", [])
-    }
     v1 = project["tracks"]["v1"]
     if script_changed or not v1:
         script_text = project["script"].strip()
@@ -1893,7 +1617,7 @@ async def _mend_and_render_locked(pid: str):
         media_dir = os.path.join(ep_dir, "media")
         set_progress(pid, 70 if script_changed else 15, "Painting narration-synced beats (AI pixel art)...")
         project["tracks"]["v1"] = await asyncio.to_thread(
-            _render_beat_clips, pid, beats, beat_durs, media_dir, concept, hero_frames,
+            _render_beat_clips, pid, beats, beat_durs, media_dir, concept,
             20, 65, draft,
         )
     elif v1:

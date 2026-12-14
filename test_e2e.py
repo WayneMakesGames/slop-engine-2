@@ -1,16 +1,20 @@
 """End-to-end acceptance test for AI Video Studio V5.0 (AI pixel-art director).
 
 Two-pass pipeline under test:
-    Pass 1  DeepSeek locks the cast + worlds -> concept/*.png (flux-1-schnell, or the
-            deterministic offline draft frame when the request sets "draft": true)
+    Pass 1  DeepSeek locks the cast + worlds -> concept/*.png (real AI tiers only:
+            optional Colab GPU -> pixel-art HF Space -> Cloudflare flux-1-schnell
+            -> Pollinations flux)
     Pass 2  DeepSeek rereads the script against that bible -> narration beats
 
 Two modes, the same output contract (1080x1920 / 60fps / h264 / yuv420p / tv / aac):
 
-    python test_e2e.py                      # fast smoke, ~25s: 2-sentence script,
-                                            # draft art + fast encode (no provider wait)
+    python test_e2e.py                      # fast smoke: 1-sentence script, real
+                                            # Pollinations-tier art + fast encode
     $env:E2E_FULL="1"; python test_e2e.py   # full run: AI-written 80+ word script,
-                                            # 8-12 beats, real provider art (~40 min)
+                                            # 8-12 beats, Tier 0/1/2 real provider art
+
+Every frame is painted by a real model tier. There is no procedural/code-drawn
+fallback and no stock-photo scraping; every available tier failing is a hard error.
 
 Run with the server already listening:
     python test_e2e.py                 # default http://127.0.0.1:8000
@@ -26,6 +30,7 @@ E2E_KEEP_PROJECT=1). Exits non-zero on the first failure and prints the server's
 error body so the defect can be fixed instead of guessed at.
 """
 import hashlib
+import inspect
 import json
 import os
 import py_compile
@@ -46,8 +51,9 @@ FAST = os.environ.get("E2E_FULL", "") != "1"
 CHECKS = 9  # compile, bootstrap, create, script+beats, concept art, build, ffprobe, edit, download
 TOPIC = "Why deep-sea anglerfish glow"
 NICHE = "Weird Science & Animal Facts"
-# Fast mode: 2 sentences -> ~2 narration beats, ~5s of video, zero provider wait.
-FAST_SCRIPT = ("The anglerfish dangles a glowing lure. Its needle teeth snap shut.")
+# Fast mode: one sentence -> 1 narration beat, and one character + one world in
+# Pass 1, so the smoke run needs only three real AI frames.
+FAST_SCRIPT = "The anglerfish dangles a glowing lure in the black water."
 ART_MIN_BYTES = 3_000 if FAST else 20_000
 DL_MIN_BYTES = 40_000 if FAST else 100 * 1024
 HTTP = requests.Session()
@@ -230,8 +236,19 @@ if not hasattr(pixel_engine, "generate_pixel_art"):
     fail("pixel_engine.generate_pixel_art is missing (AI art factory not wired)")
 if not hasattr(pixel_engine, "render_beat_clip_from_art"):
     fail("pixel_engine.render_beat_clip_from_art is missing")
+RETIRED_PAINTERS = ("draw_sprite_64", "draw_sprite_frame", "render_scene_frame",
+                    "render_scene_frames", "render_scene_gif", "render_scene_mp4",
+                    "render_sprite_preview", "_local_image", "_draw_background",
+                    "_draw_human", "_draw_vehicle", "_draw_animal", "_draw_prop")
+leftovers = [name for name in RETIRED_PAINTERS if hasattr(pixel_engine, name)]
+if leftovers:
+    fail(f"procedural Pillow painters are still exposed: {leftovers}")
+if "prefer_local" in inspect.signature(pixel_engine.generate_pixel_art).parameters:
+    fail("generate_pixel_art still accepts prefer_local (code-drawn fallback)")
+if "is_sprite" not in inspect.signature(pixel_engine.generate_pixel_art).parameters:
+    fail("generate_pixel_art is missing the is_sprite parameter")
 ok(f"{len(MODULES)} modules compile; AI art factory + camera clips present, "
-   f"cameras={list(pixel_engine.CAMERAS)}")
+   f"cameras={list(pixel_engine.CAMERAS)}, no procedural painters")
 
 # --------------------------------------------------------------------------- #
 # 2. Bootstrap
@@ -249,7 +266,8 @@ for attempt in range(30):
     time.sleep(1)
 if boot is None:
     fail(f"server not reachable at {BASE} (is uvicorn running?)")
-for key in ("projects", "niches", "voices", "music_files", "art_status", "cf_configured"):
+for key in ("projects", "niches", "voices", "music_files", "art_status", "cf_configured",
+            "colab_configured"):
     if key not in boot:
         fail(f"bootstrap payload missing {key!r}")
 if not boot.get("api_key_set"):
@@ -257,8 +275,12 @@ if not boot.get("api_key_set"):
 art = boot["art_status"]
 if not art.get("default_provider"):
     fail(f"art_status has no default_provider: {art}")
+last = art.get("last_build") or {}
+if last:
+    log(f"  [PIXEL BACKEND] last retained build {last.get('project')}: "
+        f"providers={last.get('providers')} tiers={last.get('tiers')}")
 ok(f"bootstrap 200 - {len(boot['projects'])} projects, provider={art['default_provider']!r}, "
-   f"cf_configured={art['cf_configured']}")
+   f"colab_configured={art['colab_configured']}, cf_configured={art['cf_configured']}")
 
 # --------------------------------------------------------------------------- #
 # 3. Create project
@@ -276,7 +298,7 @@ if project.get("visual_mode") != "pixel":
 if project.get("concept_art") not in ({}, None):
     fail(f"new project should start without concept art (got {project.get('concept_art')!r})")
 if FAST:
-    # Skip the DeepSeek script writer: a 2-sentence script keeps the smoke run short
+    # Skip the DeepSeek script writer: a one-sentence script keeps the smoke run short
     # while still driving both director passes, the render and the AI editor.
     saved = dict(project, script=FAST_SCRIPT)
     r = HTTP.post(f"{BASE}/api/projects/{pid}/save", json=saved, timeout=30)
@@ -301,7 +323,7 @@ try:
             fail(f"the injected script did not round-trip through /api/projects/{pid}/save")
         if project.get("beats"):
             fail("a fresh script must not carry stored beats yet")
-        ok("fast mode: 2-sentence script staged; Pass 1 plans the beats below")
+        ok(f"fast mode: {len(words)}-word script staged; Pass 1 plans the beats below")
     else:
         step(f"POST /api/projects/{pid}/generate_script")
         t = time.time()
@@ -390,9 +412,12 @@ try:
                 fail(f"GET {src} content-type is {ctype!r}, expected image/*")
             if len(got.content) < ART_MIN_BYTES:
                 fail(f"{src} is only {len(got.content)} bytes - art did not render")
-            if FAST and asset.get("art_provider") != "local-draft":
-                fail(f"{kind} {asset.get('id')!r} provider is {asset.get('art_provider')!r}, "
-                     "expected the offline draft renderer in fast mode")
+            provider = (asset.get("art_provider") or "").strip()
+            if provider not in pixel_engine.PIXEL_PROVIDERS:
+                fail(f"{kind} {asset.get('id')!r} provider is {provider!r}, expected one of "
+                     f"{pixel_engine.PIXEL_PROVIDERS}")
+            log(f"  [PIXEL BACKEND] {kind} {asset.get('id')}: Tier {asset.get('art_tier')} "
+                f"{provider} ({asset.get('art_backend')})")
             if asset.get("art_error"):
                 paint_errors.append(f"{asset['id']}: {asset['art_error']}")
     locked_beats = project.get("beats") or []
@@ -407,8 +432,7 @@ try:
         log(f"WARN: provider hiccups (server fell back): {paint_errors}")
     log(f"  cast: {[c['id'] for c in chars]}  worlds: {[e['id'] for e in envs]}  "
         f"provider: {chars[0].get('art_provider')!r}  in {time.time() - t:.1f}s")
-    ok(f"Pass 1 locked the cast/worlds, painted every PNG "
-       f"({'offline draft renderer' if FAST else 'real art API'}), "
+    ok(f"Pass 1 locked the cast/worlds, painted every PNG with a real AI tier, "
        f"and locked all {len(locked_beats)} beat ids to them")
 
     # ----------------------------------------------------------------------- #
@@ -455,6 +479,11 @@ try:
             fail(f"clip {c.get('id')} camera {c.get('camera')!r} is not a real camera move")
         if not (c.get("art_provider") or "").strip():
             fail(f"clip {c.get('id')} recorded no art provider - was it painted by AI?")
+        if c.get("art_provider") not in pixel_engine.PIXEL_PROVIDERS:
+            fail(f"clip {c.get('id')} provider {c.get('art_provider')!r} is not one of "
+                 f"{pixel_engine.PIXEL_PROVIDERS}")
+        log(f"  [PIXEL BACKEND] clip {i + 1}: Tier {c.get('art_tier')} "
+            f"{c.get('art_provider')} ({c.get('art_backend')})")
         if c.get("narration_line") != beats_out[i]["narration_line"]:
             fail(f"clip {c.get('id')} narration_line drifted from beat {i}")
         if c.get("character_id") not in char_ids or c.get("environment_id") not in env_ids:
@@ -587,7 +616,7 @@ finally:
 if _STEP_NO[0] != CHECKS:
     fail(f"ran {_STEP_NO[0]} checks, expected {CHECKS}")
 log(f"\nRESULT: ALL {CHECKS} CHECKS PASSED in {time.time() - T0:.1f}s")
-log(f"  mode    : {'fast smoke - draft art + fast encode' if FAST else 'full - real AI provider art'}")
+log(f"  mode    : {'fast smoke - real Pollinations-tier art + fast encode' if FAST else 'full - real AI provider art'}")
 log(f"  project : {pid}")
 log(f"  script  : {len(words)} words / {len(locked_beats)} narration beats")
 log(f"  concept : {[c['id'] for c in chars]} + {[e['id'] for e in envs]} "
