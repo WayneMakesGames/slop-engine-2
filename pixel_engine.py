@@ -1046,22 +1046,24 @@ def _fit_vertical(img: Image.Image, width: int, height: int, crop_bottom: int = 
 def _pixel_grid(img: Image.Image, crop_bottom: int = 0, sprite: bool = False) -> Image.Image:
     """Downsample model output into crisp Dead Cells-style pixel clusters.
 
-    Scenes: centre-crop to 9:16 -> LANCZOS to 216x384 (a human figure reads
-    ~64-80px tall) -> adaptive 48-colour quantize with dithering OFF (cel-shaded
-    clusters instead of Floyd-Steinberg noise) -> NEAREST x5 to 1080x1920.
+    Scenes: centre-crop to 9:16 at native resolution -> one LANCZOS pass straight to
+    216x384 (a human figure reads ~64-80px tall) -> adaptive 48-colour quantize with
+    dithering OFF (cel-shaded clusters instead of Floyd-Steinberg noise) -> NEAREST
+    x5 to 1080x1920. No 1080p intermediate, so provider detail is never resampled twice.
 
-    Sprites: square crop -> LANCZOS 64x64 (rd-flow-64's native grid) -> the same
+    Sprites: native square crop -> LANCZOS 64x64 (rd-flow-64's native grid) -> the same
     no-dither adaptive quantize -> centred on a 216x384 card -> NEAREST x5, so the
     character reference sits on the same 5x5 lattice as the scenes.
     """
-    fitted = _fit_vertical(img, max(1, ART_GRID_W * ART_SCALE), max(1, ART_GRID_H * ART_SCALE),
-                           crop_bottom=crop_bottom)
+    img = img.convert("RGB")
+    if crop_bottom > 0 and img.height > crop_bottom * 2:
+        img = img.crop((0, 0, img.width, img.height - crop_bottom))
     if sprite:
-        side = min(fitted.size)
-        left = (fitted.width - side) // 2
-        top = (fitted.height - side) // 2
-        fitted = fitted.crop((left, top, left + side, top + side))
-        small = fitted.resize((SPRITE_SIZE, SPRITE_SIZE), Image.Resampling.LANCZOS)
+        side = min(img.size)
+        left = (img.width - side) // 2
+        top = (img.height - side) // 2
+        small = img.crop((left, top, left + side, top + side)).resize(
+            (SPRITE_SIZE, SPRITE_SIZE), Image.Resampling.LANCZOS)
         small = small.quantize(colors=ART_COLORS, method=Image.Quantize.MEDIANCUT,
                                dither=Image.Dither.NONE).convert("RGB")
         bg = BUBBLEGUM_PALETTE["sky_bot"]
@@ -1071,7 +1073,7 @@ def _pixel_grid(img: Image.Image, crop_bottom: int = 0, sprite: bool = False) ->
         canvas.paste(sprite_card, (0, (ART_GRID_H - ART_GRID_W) // 2))
         small = canvas
     else:
-        small = fitted.resize((ART_GRID_W, ART_GRID_H), Image.Resampling.LANCZOS)
+        small = _fit_vertical(img, ART_GRID_W, ART_GRID_H)
         small = small.quantize(colors=ART_COLORS, method=Image.Quantize.MEDIANCUT,
                                dither=Image.Dither.NONE).convert("RGB")
     return small.resize((OUT_W, OUT_H), Image.Resampling.NEAREST)
